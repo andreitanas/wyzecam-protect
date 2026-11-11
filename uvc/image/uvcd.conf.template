@@ -28,8 +28,12 @@
 # Day/night switching points, in uvcd's exposure figure (larger is darker:
 # log2 of exposure lines x gain, x 65536; "daynight" lines in the log show
 # it). Protect's custom night mode moves both.
-#NIGHT_EXPOSURE=1200000
+#NIGHT_EXPOSURE=1070000
 #DAY_EXPOSURE=800000
+
+# Two-way audio: Protect's talk button plays on the camera's speaker
+# (0: no speaker is reported to Protect)
+#TALKBACK=1
 
 # Hardware watchdog timeout in seconds (0: off)
 #WATCHDOG=60

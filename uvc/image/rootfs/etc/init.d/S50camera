@@ -10,9 +10,12 @@ start)
 	modprobe t20-isp && modprobe jxf2x ||
 		logger -s -t camera "camera drivers not loaded"
 	modprobe t20-vpu || logger -s -t camera "VPU encoders not loaded"
-	# The microphone: AIC, internal codec, their card; /dev/dsp
+	# The microphone and the speaker: AIC, internal codec, the speaker
+	# amplifier (the card waits for it), their card; /dev/dsp
 	modprobe snd-soc-jz4740-i2s &&
-		modprobe snd-soc-t20-codec && modprobe snd-soc-simple-card &&
+		modprobe snd-soc-t20-codec &&
+		modprobe snd-soc-simple-amplifier &&
+		modprobe snd-soc-simple-card &&
 		modprobe snd-pcm-oss ||
 		logger -s -t camera "audio drivers not loaded"
 	sensor=$(dmesg | grep -m1 -oE 'jxf2x [^:]*: jxf2[0-9]' | grep -oE 'jxf2[0-9]$')

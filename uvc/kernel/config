@@ -178,15 +178,17 @@ CONFIG_VIDEO_INGENIC_T20_VPU=m
 # probe at boot) and the microphone's
 CONFIG_DMADEVICES=y
 CONFIG_DMA_JZ4780=y
-# Audio: the microphone through the AIC and the internal codec (our patch
-# 0014); modules, like the media drivers
+# Audio: the microphone and the speaker through the AIC and the internal
+# codec (our patch 0014), the speaker amplifier's enable GPIO; modules, like
+# the media drivers
 CONFIG_SOUND=m
 CONFIG_SND=m
 CONFIG_SND_SOC=m
 CONFIG_SND_JZ4740_SOC_I2S=m
 CONFIG_SND_SOC_T20_CODEC=m
+CONFIG_SND_SOC_SIMPLE_AMPLIFIER=m
 CONFIG_SND_SIMPLE_CARD=m
-# /dev/dsp: the simplest way to read samples (tests, uvcd)
+# /dev/dsp: the simplest way to read and write samples (tests, uvcd)
 CONFIG_SND_OSSEMUL=y
 CONFIG_SND_PCM_OSS=m
 

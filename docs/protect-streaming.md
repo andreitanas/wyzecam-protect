@@ -89,6 +89,113 @@ A G5 answers a probe within 20 ms with a script tag `onRtt`: `{encDelay: 50,
 id: 'andd', rttMillis: 94}`. rttMillis is the shared clock's time now minus
 the probe's time, encDelay the camera's delay from capture to sending.
 
+## Talkback
+
+Two-way audio: the app's talk button, played on the camera's speaker. Read
+on 2026-11-10 from Protect 7.3.74's code on the NVR
+(`/usr/share/unifi-protect/app/service.js`, minified; its message strings
+find the places) and its web UI's
+(`node_modules/@ubnt/unifi-protect-ui-internal/dist/vantage.js`), and from
+the `cameras` table. uvcd's side (`uvc/src/talkback.c`, `talkdec.c`) plays
+the web UI's talk on the second camera's speaker (2026-11-10, Opus in RTP,
+payload type 111, about 3% of the packets lost). The iOS app's talk does
+not: it opens `/ws/talkback` (Protect logs "Talkback using UDP/AAC" and
+"Talkback channel opened"), Protect sends the camera one 11-byte ADTS
+datagram, and nothing follows for as long as the channel is open. Whether
+the app sends Protect no audio or Protect does not pass it on is not
+known; the same button on a UniFi camera with a speaker has not been
+tried.
+
+- **Having a speaker.** Protect makes a camera's `featureFlags` from the
+  hello's `features` at every connection (`ubntAvclientHello`, then
+  `deserializeFromCamera`), under its own names: `hasSpeaker` is
+  `features.speaker`, `canAdjustSpeakerVolume` is
+  `features.adjustableSpeakerVolume`. A `hasSpeaker` key in `features` is
+  not read. The web UI shows Talk for `featureFlags.hasSpeaker` with a
+  microphone, and a speaker volume slider for `canAdjustSpeakerVolume`.
+- **The audio** comes as UDP datagrams to the camera's port 7004
+  (`talkbackSettings.bindPort`), in one of two formats. No control message
+  says that a talk starts or ends.
+  - **AAC**, `typeIn: "serverudp"`, the default: AAC-LC, 22050 Hz mono, as an
+    ADTS stream. `GET /api/ws/talkback?camera=<id>` gives a client a
+    WebSocket, and Protect sends each message the client writes to it as one
+    datagram (`websocket.talkback.handleConnection`; it warns when a send
+    takes over 46 ms, one 1024-sample frame). `GET /api/tcp/talkback` without
+    `source=ucore` is the same over a WebRTC data channel and Protect's TCP
+    bridge (`init.talkback`), and also names `udp://<camera>:7004` for a
+    client on the camera's network to send to itself.
+  - **Opus**, `typeIn: "serverudp-rtp"`: RTP packets. `GET
+    /api/tcp/talkback?source=ucore&camera=<id>&msId=<id>` answers with
+    `audioRemoteTrackUrl: rtp://<camera>:7004` for UniFi OS, which hands the
+    browser's WebRTC audio track on to it. The web UI (7.3.31) talks only
+    this way (`getTalkback`). HomeKit and the integration API's
+    `create-talkback-session` use it too.
+- **ChangeTalkbackSettings** tells the camera which format comes
+  (`updateTalkbackSettings`): at every connection, and before a talk in the
+  other format. `{typeFmt: "aac", typeIn: "serverudp", bindAddr: "0.0.0.0",
+  bindPort: 7004, filterAddr: null, filterPort: null, channels: 1,
+  samplingRate: 22050, bitsPerSample: 16, quality: 100}`, or with `typeFmt:
+  "opus"`, `typeIn: "serverudp-rtp"` and `samplingRate: 24000` (16000 for
+  the G6 "edge" models). Protect waits for the reply and stores it as the
+  camera's `talkbackSettings`; a G4 Instant's has `filterAddr: ""` and
+  `filterPort: 0`. Protect sent it to uvcd all along, speaker or not, and
+  took uvcd's echo.
+- **ChangeSoundLedSettings** carries the speaker's switch and volume with
+  the status light: `speakerEnabled` (0 or 1), `speakerVolume` (0-100),
+  `systemSoundsEnabled`, `ringVolume` (`updateSoundLedSettings`). No reply
+  is waited for.
+- **uvcd** reports `speaker` and `adjustableSpeakerVolume`, listens on 7004
+  whenever it runs, and takes a talk's first datagram for what it is (an
+  ADTS header, or RTP version 2), falling back on ChangeTalkbackSettings.
+  ADTS frames are found by their headers, so any cut of the stream into
+  datagrams plays, and a datagram that starts with a header drops what a
+  lost one left unfinished. RTP packets are put back in order by sequence
+  number; a packet is given up as lost once three later ones wait, and
+  Opus's concealment (and the next packet's copy, if it has one) fills in.
+  The talk is over after 2 s without a datagram.
+- **To test without Protect**: `python3 uvc/tools/talkback_send.py <camera>`
+  (a tone, a file or the Mac's microphone, in either format, with loss and
+  reordering); `uvc/build/test_talkback listen aac out.raw` takes the
+  camera's place on the Mac. `make -C uvc test` runs both formats through
+  lost, swapped and re-cut datagrams.
+- **Not known**: why the iOS app's talk carries no audio (above); whether
+  UniFi OS's RTP is ever stereo or uses DTX (uvcd's decoder takes these).
+
+## Feature flags and the HDR setting
+
+Protect makes a camera's `featureFlags` from the hello's `features` at
+every connection, under its own names (`deserializeFromCamera` in
+`service.js`). The keys uvcd sent as Protect's API names them
+(`hasInfrared`, `hasMic`, `hasWdr`, `hasHdr`, `hasMotionZones`,
+`hasPrivacyMask`, `isPtz`, `hasSpeaker`) were never read. Read are:
+`speaker`, `adjustableSpeakerVolume`, `ledStatus` (the status light
+switch), `truedaynight` (`hasInfrared`), `ledIR`, `adjustableIR`,
+`externalIR`, `hdr`, `mic`, `aec`, `ptz`, `privacyMask`, `excludeZone`.
+`hasWdr`, `hasMotionZones` and `canAdjustIspSettings` are always true.
+uvcd sends `hdr`, `ledStatus`, `truedaynight`, `ledIR`, `speaker` and
+`adjustableSpeakerVolume` since 2026-11-10, and Protect's database then
+had the matching flags true.
+
+The web UI offers WDR only in the high frame rate video mode
+(`hasWdr && videoMode === "highFps"`) and HDR otherwise (`hasHdr`): Off,
+Medium, High. Protect's names for the three are off, auto and on
+(`hdrTypeToMode`): `hdrMode` false; `hdrMode` true with the ISP settings'
+`hdrMode: "normal"`; true with `"superHdr"`.
+
+- Medium to High and back is a ChangeIspSettings. Off to on and back is
+  `toggleHdrMode`: Protect sets the camera's
+  `videoReconfigurationInProgress`, asks for the video settings (an empty
+  ChangeVideoSettings; the reply's `video.hdrMode` is the camera's state),
+  and if they differ sends `{"video": {"hdrMode": 0 | 1}}`. It clears the
+  flag when a stream of the camera is provisioned anew (`onProvisionEnd`),
+  not on the reply: a UniFi camera restarts its video for this. While the
+  flag is set the web UI disables all of the camera's image settings. uvcd
+  did not restart anything at first and the settings stayed disabled after
+  a switch to Off; it now stops and starts its three streams, and they
+  stay usable.
+- Protect sends `hdrMode` only when the user changes it, not at a
+  connection, so the camera has to remember it (uvcd's state file).
+
 ## Decisions
 
 - **Decision (2026-11-09): tag timestamps count from each connection's first

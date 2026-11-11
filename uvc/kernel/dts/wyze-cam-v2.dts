@@ -78,13 +78,29 @@
 		post-power-on-delay-ms = <200>;
 	};
 
-	/* The microphone through the internal codec (the speaker: not yet) */
+	/*
+	 * Speaker amplifier enable: PB31 (GPIO 63), high = on. The vendor
+	 * board.h's GPIO_SPEAKER_EN; the camera's U-Boot calls it
+	 * SPK_able_gpio and leaves it low.
+	 */
+	speaker_amp: speaker-amplifier {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&gpb 31 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Amplifier";
+	};
+
+	/* The microphone and the speaker through the internal codec */
 	sound {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "wyze-cam-v2";
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&dai_codec>;
 		simple-audio-card,frame-master = <&dai_codec>;
+		simple-audio-card,aux-devs = <&speaker_amp>;
+		simple-audio-card,widgets = "Speaker", "Speaker";
+		simple-audio-card,routing =
+			"Amplifier INL", "HPOUT",
+			"Speaker", "Amplifier OUTL";
 
 		simple-audio-card,cpu {
 			sound-dai = <&aic>;

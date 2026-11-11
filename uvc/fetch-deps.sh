@@ -13,12 +13,14 @@ DROPBEAR=2026.94
 BUSYBOX=1.37.0
 VOAAC=0.1.3
 OPUS=1.5.2
+PVAAC=android-2.2.3_r2
 WPA=2.11
 LIBNL_TINY=40493a655d8caa2ccf5206dde1e733abe2920432
 WPA_SHA256=912ea06f74e30a8e36fbb68064d6cdff218d8d591db0fc5d75dee6c81ac7fc0a
 LIBNL_TINY_SHA256=a3f0456006b72352f0ccc9a653eb2428a03bc3ff3c6987a858b0c060ac19b181
 DLMALLOC_SHA256=be7be56b40b4b31417e74e77687f9b96127ea6cae534cf236aee40a4c739508d
 OPUS_SHA256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+PVAAC_SHA256=2fbf0561aa449df8492c9ede77a3b3aa4ae9a30745ea7725a46ab7ad7d58efaa
 VOAAC_SHA256=ae38610405f862237f6c70360c406297cc4222abf82e86722c505ba74b53a97d
 # Signed by the Dropbear release key F734 7EF2 EE2E 07A2 6762 8CA9 4493 1494 F29C 6773
 DROPBEAR_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
@@ -57,6 +59,25 @@ if [ ! -d opus ]; then
     tar xzf opus.tar.gz
     rm opus.tar.gz
     mv "opus-$OPUS" opus
+fi
+
+# AAC-LC decoder for talkback (PacketVideo's, from Android 2.2's OpenCORE,
+# Apache-2.0, fixed point): Protect's older talk path sends ADTS AAC
+# (docs/protect-streaming.md). Only the decoder's directory is kept of the
+# 60 MB archive; decoder_aac.cpp is its OpenCORE wrapper, not built.
+if [ ! -d pv-aacdec ]; then
+    curl -fsSL "https://github.com/aosp-mirror/platform_external_opencore/archive/refs/tags/$PVAAC.tar.gz" -o opencore.tar.gz
+    echo "$PVAAC_SHA256  opencore.tar.gz" | shasum -a 256 -c - >/dev/null
+    mkdir pv-aacdec.tmp
+    tar xzf opencore.tar.gz -C pv-aacdec.tmp --strip-components=1 \
+        "platform_external_opencore-$PVAAC/codecs_v2/audio/aac/dec/src" \
+        "platform_external_opencore-$PVAAC/codecs_v2/audio/aac/dec/include" \
+        "platform_external_opencore-$PVAAC/NOTICE"
+    rm opencore.tar.gz
+    mkdir pv-aacdec
+    mv pv-aacdec.tmp/codecs_v2/audio/aac/dec/src pv-aacdec.tmp/codecs_v2/audio/aac/dec/include \
+        pv-aacdec.tmp/NOTICE pv-aacdec/
+    rm -r pv-aacdec.tmp pv-aacdec/src/decoder_aac.cpp pv-aacdec/include/decoder_aac.h
 fi
 
 # stb_image_write: JPEG encoding of detection crops.

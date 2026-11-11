@@ -10,6 +10,7 @@ NCNN := third_party/ncnn
 STB := third_party/stb
 VOAAC := third_party/vo-aacenc
 OPUS := third_party/opus
+PVAAC := third_party/pv-aacdec
 # libopus's own source lists (make syntax); fixed-point build, no float API
 # (on the T20 the float build is a quarter slower, and -O3 an eighth faster than -O2)
 -include $(OPUS)/celt_sources.mk $(OPUS)/silk_sources.mk $(OPUS)/opus_sources.mk
@@ -18,12 +19,20 @@ OPUS_CFLAGS := -std=gnu11 -O3 -DOPUS_BUILD -DFIXED_POINT -DDISABLE_FLOAT_API -DH
 	-DVAR_ARRAYS -DHAVE_STDINT_H -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk \
 	-I$(OPUS)/silk/fixed -I$(OPUS)/src -ffunction-sections -fdata-sections -w
 
+# The AAC decoder for talkback: C in .cpp files, AAC-LC only (without
+# -DAAC_PLUS its SBR files compile to nothing); src/pvaac has the two OpenCORE
+# headers it asks for
+PVAAC_SRC := $(wildcard $(PVAAC)/src/*.cpp)
+PVAAC_CXXFLAGS := -std=gnu++98 -O2 -fno-exceptions -fno-rtti -Isrc/pvaac -I$(PVAAC)/include \
+	-I$(PVAAC)/src -ffunction-sections -fdata-sections -w
+
 SRC := $(wildcard src/*.c) $(wildcard src/*.cpp)
 DEP_SRC := $(wildcard $(MBEDTLS)/library/*.c) $(CJSON)/cJSON.c \
 	$(VOAAC)/common/cmnMemory.c $(wildcard $(VOAAC)/aacenc/basic_op/*.c) \
-	$(wildcard $(VOAAC)/aacenc/src/*.c) $(OPUS_SRC)
+	$(wildcard $(VOAAC)/aacenc/src/*.c) $(OPUS_SRC) $(PVAAC_SRC)
 CFLAGS_COMMON := -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Os \
 	-Isrc -I$(MBEDTLS)/include -I$(CJSON) -I$(STB) -I$(VOAAC)/common/include -I$(OPUS)/include \
+	-I$(PVAAC)/include -Isrc/pvaac \
 	-ffunction-sections -fdata-sections -MMD -MP
 DEP_CFLAGS := -std=gnu11 -Os -I$(MBEDTLS)/include -I$(MBEDTLS)/library -I$(CJSON) \
 	-I$(VOAAC)/common/include -I$(VOAAC)/aacenc/inc -I$(VOAAC)/aacenc/basic_op \
@@ -63,6 +72,15 @@ $(NCNN_CAMERA):
 FASTCONV_FLAGS := -O3 -ffp-contract=fast -fno-math-errno -fno-trapping-math
 build/host/src/fastconv.o build/camera/src/fastconv.o: CXXFLAGS_COMMON += $(FASTCONV_FLAGS)
 
+# Before the rules for our own C++, which would take these too
+build/host/$(PVAAC)/%.o: $(PVAAC)/%.cpp
+	@mkdir -p $(dir $@)
+	$(HOST_CXX) $(PVAAC_CXXFLAGS) -c $< -o $@
+
+build/camera/$(PVAAC)/%.o: $(PVAAC)/%.cpp
+	@mkdir -p $(dir $@)
+	$(CAMERA_CXX) $(PVAAC_CXXFLAGS) -c $< -o $@
+
 build/host/%.o: %.cpp | $(NCNN_HOST)
 	@mkdir -p $(dir $@)
 	$(HOST_CXX) $(CXXFLAGS_COMMON) -Ibuild/ncnn-host/src -c $< -o $@
@@ -86,7 +104,7 @@ LIB_HOST_OBJ := $(filter-out build/host/src/main.o,$(HOST_OBJ))
 
 all: build/uvcd
 
-third_party/mbedtls third_party/cjson third_party/opus:
+third_party/mbedtls third_party/cjson third_party/opus third_party/pv-aacdec:
 	./fetch-deps.sh
 
 build/uvcd: $(HOST_OBJ) $(NCNN_HOST)
@@ -126,6 +144,20 @@ build/test_opus-mipsel: test/test_opus.c $(addprefix build/camera/,$(OPUS_SRC:.c
 build/test_opus: test/test_opus.c $(addprefix build/host/,$(OPUS_SRC:.c=.o))
 	$(HOST_CC) $(CFLAGS_COMMON) -o $@ $^ -lm
 
+# Talkback's decoding: both formats through loss and reordering (test/test_talkback.c)
+build/test_talkback: test/test_talkback.c build/host/src/talkdec.o build/host/src/aacdec.o \
+		build/host/src/util.o build/host/$(MBEDTLS)/library/sha1.o \
+		build/host/$(MBEDTLS)/library/platform_util.o \
+		$(addprefix build/host/,$(OPUS_SRC:.c=.o) $(PVAAC_SRC:.cpp=.o) \
+			$(patsubst %.c,%.o,$(filter $(VOAAC)/%,$(DEP_SRC))))
+	$(HOST_CC) $(CFLAGS_COMMON) -o $@ $^ -lpthread -lm
+build/test_talkback-mipsel: test/test_talkback.c build/camera/src/talkdec.o build/camera/src/aacdec.o \
+		build/camera/src/util.o build/camera/$(MBEDTLS)/library/sha1.o \
+		build/camera/$(MBEDTLS)/library/platform_util.o \
+		$(addprefix build/camera/,$(OPUS_SRC:.c=.o) $(PVAAC_SRC:.cpp=.o) \
+			$(patsubst %.c,%.o,$(filter $(VOAAC)/%,$(DEP_SRC))))
+	$(CAMERA_CC) $(CFLAGS_COMMON) -static -s -Wl,--gc-sections -o $@ $^ -lpthread -lm
+
 # TLS handshake cost against Protect, on the camera (test/test_tls.c)
 build/test_tls-mipsel: test/test_tls.c build/camera/src/tls.o build/camera/src/util.o \
 		build/camera/src/camera_malloc.o \
@@ -147,13 +179,14 @@ build/test_fastconv_asan: test/test_fastconv.cpp src/fastconv.cpp $(NCNN_HOST)
 		-I$(NCNN)/src -o $@ $^ -lpthread
 
 test: build/test_flv build/test_motion build/test_smart build/test_stream_reply build/test_flv_timeline \
-		build/test_fastconv build/test_fastconv_asan
+		build/test_fastconv build/test_fastconv_asan build/test_talkback
 	./build/test_fastconv third_party/models/yolo-fastest-1.1 2>&1 | grep -v "^overwrite built-in"
 	./build/test_fastconv_asan third_party/models/yolo-fastest-1.1 2>&1 | grep -c "largest difference"
 	./build/test_motion
 	./build/test_smart
 	./build/test_stream_reply
 	./build/test_flv_timeline
+	./build/test_talkback
 	./test/run.sh
 
 clean:

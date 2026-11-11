@@ -46,8 +46,11 @@ static cJSON *defaults(void) {
     return p;
 }
 
-void isp_init(void) {
+static int hdr = 1; // guarded by lock
+
+void isp_init(int hdr_on) {
     pthread_mutex_lock(&lock);
+    hdr = !!hdr_on;
     state = defaults();
     pthread_mutex_unlock(&lock);
 }
@@ -60,6 +63,24 @@ static int num(const char *k) {
 static const char *str(const char *k) {
     const char *v = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(state, k));
     return v ? v : "";
+}
+
+int isp_hdr(void) {
+    pthread_mutex_lock(&lock);
+    int on = hdr;
+    pthread_mutex_unlock(&lock);
+    return on;
+}
+
+void isp_set_hdr(int on) {
+    pthread_mutex_lock(&lock);
+    int changed = hdr != !!on;
+    hdr = !!on;
+    pthread_mutex_unlock(&lock);
+    if (changed) {
+        cJSON *res = isp_change(NULL, 0); // applies it with the other settings
+        cJSON_Delete(res);
+    }
 }
 
 cJSON *isp_change(const cJSON *payload, int reset) {
@@ -83,7 +104,10 @@ cJSON *isp_change(const cJSON *payload, int reset) {
         .denoise = num("denoise"),
         .flip = num("flip") == 1,
         .mirror = num("mirror") == 1,
-        .wdr = num("wdr"),
+        // Not Protect's "wdr", which it always sends as 1 and shows no
+        // setting for: its HDR setting, Off, Medium (video hdrMode on) or
+        // High (and this hdrMode "superHdr")
+        .wdr = !hdr ? 0 : !strcmp(str("hdrMode"), "superHdr") ? 2 : 1,
     };
     // Protect's night mode setting, camera side: "manual" is always day
     // (irLedLevel 0) or always night, "auto" switches; irLedLevel 0 keeps the

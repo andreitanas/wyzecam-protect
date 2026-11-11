@@ -34,8 +34,8 @@ cp build/uvcd-mipsel $P/rom/uvc/uvcd
 cp third_party/models/yolo-fastest-1.1.param third_party/models/yolo-fastest-1.1.bin \
     $P/rom/uvc/models/
 # Driver tests (docs/kernel-modern.md, hardware test plan), ISP registers
-# and controls (docs/t20-isp-hardware.md), the microphone
-for t in v4l2grab v4l2jpeg v4l2h264 isptool audiorec; do
+# and controls (docs/t20-isp-hardware.md), the microphone, the speaker
+for t in v4l2grab v4l2jpeg v4l2h264 isptool audiorec audioplay; do
     $ZCC -o $P/usr/bin/$t capture/$t.c
 done
 

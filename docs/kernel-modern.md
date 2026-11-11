@@ -17,7 +17,7 @@ them to H.264 and JPEG, and uvcd streams them to Protect (2026-10-28). Read
 | Interrupts (INTC) | mainline `irq-ingenic` (jz4780) | runs |
 | Timers | mainline `ingenic-sysost` (OST) and `ingenic-timer` (TCU) | runs: OST is the clocksource (24 MHz, BogoMIPS 858), TCU registered too |
 | UART console (ttyS1) | mainline `8250_ingenic` | runs |
-| Pins, GPIO, LEDs, `/sys/class/gpio` | mainline `pinctrl-ingenic` + T20 (patch 0008) | runs: IR cut filter (GPIO 25/26) and IR LEDs (GPIO 49) checked from frames; the status LEDs not checked by eye |
+| Pins, GPIO, LEDs, `/sys/class/gpio` | mainline `pinctrl-ingenic` + T20 (patch 0008) | runs: IR cut filter (GPIO 25/26) and IR LEDs (GPIO 49) checked from frames; the status LEDs by eye on the second camera (2026-11-10) |
 | SPI NOR flash, partitions | gtxaspec's `spi-ingenic-sfc` (0005, 0009), mainline spi-nor + 32 KiB erase (0010) | runs: reads, `flashcp` writes, JFFS2 config |
 | SD card (MSC0) | mainline `jz4740_mmc`, DMA through the PDMA (`dma-jz4780`, built in) | runs: 16 MB/s reads (one 8 GB card read only zeros; see below) |
 | Watchdog | mainline `jz4740_wdt` | runs: `/dev/watchdog`, an unfed watchdog resets the SoC |
@@ -28,7 +28,7 @@ them to H.264 and JPEG, and uvcd streams them to Protect (2026-10-28). Read
 | ISP | ours, `t20-isp` (patch 0012), from [`t20-isp-hardware.md`](t20-isp-hardware.md) | runs: 1920x1080 NV12 at 24.6 fps in colour: black level, auto white balance, colour matrix, sRGB gamma, noise reduction, sharpening, brightness/contrast/saturation |
 | JPEG encoder (VPU) | ours, `t20-vpu` (patch 0013; the VPU sequence and Huffman table from Ingenic's GPL X1000/T31 drivers) | runs: 1080p NV12 to JPEG in 10.7 ms, from a file or an ISP frame as a dma-buf |
 | H.264 encoder (VPU) | ours, `t20-vpu` (patch 0013; register names from Ingenic's GPL Helix encoder, the T20's values in [`t20-isp-hardware.md`](t20-isp-hardware.md)) | runs: 1080p Main profile, CABAC, I and P frames, 16 ms a frame in the VPU, constant QP or bit rate; streams pass strict ffmpeg decoding |
-| Audio | mainline `jz4740-i2s` (T20 variant) and `dma-jz4780`, our `t20-codec` (patches 0014, 0015; sequences from Ingenic's GPL OSS driver) | runs: the microphone at 8-96 kHz through `/dev/dsp` (OSS emulation) or ALSA; `audiorec` records it; uvcd high-passes and amplifies it in software; the speaker is not driven yet |
+| Audio | mainline `jz4740-i2s` (T20 variant) and `dma-jz4780`, our `t20-codec` (patches 0014, 0015; sequences from Ingenic's GPL OSS driver) | runs: the microphone at 8-96 kHz through `/dev/dsp` (OSS emulation) or ALSA; `audiorec` records it; uvcd high-passes and amplifies it in software. Written, builds, not run (2026-11-10): the speaker (the DAC, the amplifier's GPIO; `audioplay`) |
 | uvcd | `src/capture_v4l2.c` (the libimp backend for the 3.10 kernel went on 2026-11-10) | runs: both H.264 streams to Protect, snapshots, object detection, auto exposure, the exposure figure for day/night; `test/test_capture_v4l2.c` (on the camera, uvcd stopped) checks streams, snapshots, raw frames, flip and mirror restarts and start/stop cycles |
 
 **Decision (2026-11-10): this kernel is the only one the repo builds for.**
@@ -109,11 +109,26 @@ new kernel and a serial console attached:
   was silent in Protect: the audio clock ran 1.2x fast (the CGU read the
   I2SCDR PLL select as the X1000's) and the signal was 30 dB too low (the
   codec's gain controls do nothing). Both fixed; see Audio gain below.
+- Speaker (2026-11-10): playback in `t20-codec` (patch 0014), the amplifier's
+  GPIO in the device tree, `audioplay` to test it; heard on the second
+  camera, whose speaker is connected ([Speaker](#speaker)). Talkback from
+  Protect's web app plays ([Talkback](#talkback)); from the iOS app no audio
+  reaches the camera yet.
+- A second camera (2026-11-10, `wyze-D5FE`, on stock firmware until then)
+  was installed with `demo.bin` and the setup button, set up from the card
+  (`make-sdcard.sh`) and adopted. Found on it and fixed: busybox's small
+  `modprobe` loads a module before what it needs and fills the kernel log
+  with "Unknown symbol" (the full one is built now); dropbear with `-R`
+  made an ED25519 host key in RAM at every boot beside the saved ECDSA one
+  (now only the saved one). It boots and streams without an SD card. After
+  a power cut Protect refuses the high and low streams for about 90 s
+  ("already published; rejecting duplicate inbound publisher"), until it
+  drops the connections from before; uvcd retries every 8 s. The status
+  LEDs are right by eye: blue connected, yellow not, and off with
+  Protect's status light switch, which shows since uvcd reports
+  `ledStatus`.
 - Snapshots (2026-10-28) take 40-60 ms, from 86-116 ms: the JPEG buffer is
   now cached (Snapshot buffers, below).
-- Not checked yet: booting without an SD card. From the scripts it should
-  work, 10 s slower (S10config waits that long for the card; the rollback
-  runs only with the card mounted; uvcd and its model are in flash).
 - Left on the test camera (2026-10-28): `/sdcard/nightlog.sh` appends the
   exposure figure, gain and day/night state to `/sdcard/nightlog.txt` every
   minute, for the night test below; stop it and delete both when done. It
@@ -147,17 +162,16 @@ new kernel and a serial console attached:
 - The streams stalled for 0.3 to 5 s whenever the detector was preempted
   inside malloc (2026-11-10): zig's libc malloc spins. uvcd has its own now
   ([Memory allocator](#memory-allocator)).
-- Next: night mode in real darkness (the day/night thresholds were measured
-  under the vendor's ISP; uvcd's exposure figure follows the same formula
-  but has not seen a dark room yet: read `/sdcard/nightlog.txt` after a
-  night), shading (needs a flat field), the speaker for talkback (the test
-  camera's speaker is not connected).
-- Needs someone at the camera or in Protect: the status LEDs by eye, the
-  8 GB card, a boot without an SD card, the way back to OpenMiko with
-  `demo.bin` (hardware test step 8), listening to the microphone in Protect
-  (the limiter has not met a loud sound yet), judging WDR level 1 and
-  whether Protect shows the WDR setting (WDR, below), and the white target
-  for shading.
+- Night mode met a dark room on the second camera (2026-11-10) and did
+  not switch; see [Night mode](#night-mode). It does now. Not yet watched
+  over a whole night.
+- Next: shading (needs a flat field), and in talkback: the iOS app
+  (Protect relays one 11-byte datagram a talk and no speech; to be compared
+  with a UniFi camera), a click when a talk starts, and 0.2 to 0.4 s
+  skipped at the start of the test sender's tones. The default picture
+  looked flat to the user, who raised the contrast: to be looked at.
+- Needs someone at the camera or in Protect: the 8 GB card, the way back
+  to OpenMiko with `demo.bin`, and the white target for shading.
 
 ## Sources
 
@@ -388,7 +402,7 @@ closed libimp and its shims went on 2026-11-10 with the 3.10 kernel's image.
 | Second stream | DS2 path: a second video node (`t20-isp-sub`, `/dev/video1`) scaled to any even size, 640x360 by default | detector channel | runs, alone or with the main stream |
 | H.264 encoder | `t20-vpu` (patch 0013), node `t20-h264`: V4L2 stateful encoder, NV12 in (MMAP or dma-buf), Annex B out (SPS and PPS before every IDR frame); controls GOP size, force key frame, frame rate control with bit rate and min/max QP (or I/P QP), frame rate by `S_PARM`. The VPU does motion search, mode decision, transform and CABAC; the driver writes the headers and runs the rate control | `IMP_Encoder_*` | runs (`v4l2h264`): 1080p at the ISP's 25 fps, 16 ms a frame in the VPU; PSNR 43 dB on a synthetic pan; 1-8 Mbit/s held within 2% |
 | JPEG | `t20-vpu` (patch 0013), node `t20-jpeg`: V4L2 mem2mem, NV12 in (MMAP or dma-buf), JFIF out, `V4L2_CID_JPEG_COMPRESSION_QUALITY` | snapshot channel | runs (`v4l2jpeg`), also while H.264 encodes (the jobs take turns); uvcd's snapshots take 40-60 ms (below) |
-| Audio | ALSA: the AIC (mainline `jz4740-i2s`, a T20 variant), PDMA (`dma-jz4780` as the X1830's), our internal codec driver `t20-codec` (patch 0014), `simple-audio-card`; the codec is the I2S master on the AIC's 256 fs system clock; its one ADC is the right channel | uvcd's `src/audio.c`: `/dev/dsp` at 16 kHz, AAC-LC 32 kbit/s (vo-aacenc), into the streams' audio track in place of silence | microphone runs (`audiorec`, `test/test_audio.c`; uvcd streams it, gain from Protect's microphone volume); speaker (DAC, amplifier GPIO) not started |
+| Audio | ALSA: the AIC (mainline `jz4740-i2s`, a T20 variant), PDMA (`dma-jz4780` as the X1830's), our internal codec driver `t20-codec` (patch 0014), `simple-audio-card`; the codec is the I2S master on the AIC's 256 fs system clock; its one ADC is the right channel | uvcd's `src/audio.c`: `/dev/dsp` at 16 kHz, AAC-LC 32 kbit/s (vo-aacenc), into the streams' audio track in place of silence | microphone runs (`audiorec`, `test/test_audio.c`; uvcd streams it, gain from Protect's microphone volume); speaker written, not run: mono playback through the DAC, `simple-audio-amplifier` on PB31 (`audioplay`); talkback in uvcd written, not run ([Talkback](#talkback)) |
 
 What `t20-isp` does today: VIC set up for the 10-bit parallel bus, the ISP core's
 geometry and Bayer order, every block that needs a memory table bypassed (white
@@ -426,6 +440,119 @@ At volume 100 a quiet room comes out at -46 dBFS RMS (peaks -21 dBFS), so
 background sound is audible and a loud sound has about 20 dB before it
 reaches the limiter. An automatic gain control in software, if needed,
 would go in the same place.
+
+### Speaker
+
+Playback in `t20-codec` (2026-11-10; heard on the second camera, a tone
+from `audioplay` at the right pitch and length while uvcd held the
+microphone). The
+DAC's sequence is the vendor's `codec_set_speaker`
+([`t20-isp-hardware.md`](t20-isp-hardware.md)). The stream is 16-bit mono:
+the AIC sends each sample in both I2S channels (its mono-to-stereo bit, as
+the vendor plays), so it does not matter which channel the one DAC takes.
+The AIC's output channel count (AICCR bits 26:24) must say one as well: it
+is two after reset and mainline's driver leaves it, and the AIC then took
+two samples a frame, so a tone played an octave up in half the time and a
+stream fed at its own pace ran dry every other block. `jz4740-i2s` sets
+the field for the T20 (patch 0014).
+
+- The DAC is a DAPM widget and the amplifier is the board's: a
+  `simple-audio-amplifier` in the device tree (`enable-gpios` PB31, high =
+  on), an auxiliary device of the `simple-audio-card`, routed codec `HPOUT`
+  to `Amplifier INL`, `Amplifier OUTL` to `Speaker`. DAPM then orders the
+  two against the pop: DAC and output driver up (about 110 ms), amplifier
+  on; amplifier off, DAC down. Both go down when the stream closes (no
+  component asks for the 5 s power-down delay), before the codec's clock
+  stops.
+- Controls: "Master Playback Volume" (0-31, CHCR bits 4:0, the vendor's
+  default 24; the vendor gives no dB scale) and "Master Playback Switch"
+  (on by default). No mute bit is known in the codec, so the switch is a
+  DAPM switch between the DAC and the output: off powers the DAC and the
+  amplifier down while the stream runs on.
+- Modules: `snd-soc-simple-amplifier` joins the list in
+  `/etc/init.d/S50camera`. The card waits for it, so without it there is no
+  microphone either.
+
+**Decision (2026-11-10): playback and capture run at one sample rate, the
+first stream's.** The codec has one rate register (CSRR) and one system
+clock (256 fs) for the ADC and the DAC, and it makes the frame clock for
+both directions. The codec driver keeps each stream's rate: the second
+stream to open is offered only the rate of the one already set up, and
+neither stream's rate changes under it. It does this itself and not with
+the DAI's `symmetric_rate`: with that the ASoC core refuses to set a
+stream's parameters a second time at another rate, which the OSS emulation
+does at every ioctl (8 kHz at the first, uvcd's 16 kHz after), and the first
+boot with it had no microphone. uvcd holds the microphone at 16
+kHz, so talkback plays at 16 kHz: through ALSA only 16000 is accepted
+while the microphone is open; through `/dev/dsp` any rate can be asked for
+and the OSS emulation resamples in the kernel (crudely), so talkback should
+ask for 16000 and resample itself if its source is not 16 kHz. The
+alternative, stopping the microphone to change the rate, would cut the
+stream's audio every time someone talks.
+
+### Talkback
+
+uvcd plays what a Protect user says into the app (`uvc/src/talkback.c`,
+`talkdec.c`, `aacdec.c`; the protocol is in
+[`protect-streaming.md`](protect-streaming.md#talkback)). Written
+2026-11-10 and tested on the host (`make -C uvc test`) and on the second
+camera: tones from `uvc/tools/talkback_send.py` in both formats, recorded
+with a microphone next to the camera, and speech from Protect's web app
+(Opus). `TALKBACK=0` in
+uvcd.conf turns it off, and then no speaker is reported to Protect.
+
+A listener thread turns the datagrams into 16 kHz mono samples and puts
+them, scaled by Protect's speaker volume (its square), in a ring; a player
+thread writes the ring to `/dev/dsp` in 20 ms pieces. The player opens the
+device when 80 ms are waiting and closes it after 2 s without audio, so the
+DAC and the amplifier are up for a talk and down otherwise. The device
+plays whole blocks only (64 ms: the OSS layer hands the driver a block
+when it is full), so the player starts with two and a half blocks of
+silence and the samples, coming at the pace they play, stay that far
+ahead. When the ring is empty and less than a block and two pieces are
+left by the clock, it writes silence; what then arrives late plays late,
+and more than 300 ms waiting is cut back to 100.
+The device is a second open of `/dev/dsp`, write-only, next to the
+microphone's read-only one, set to 16-bit mono at 16000 Hz as `audioplay`
+does (stereo is written if the device insists); `pcm_open`, `pcm_write` and
+`pcm_close` in `talkback.c` are all that know it.
+
+**Decision (2026-11-10): talkback decodes both of Protect's formats, Opus
+with the libopus already there and AAC with PacketVideo's decoder.** Which
+format arrives is the client's choice, not the camera's: the web UI sends
+Opus in RTP, the older WebSocket and TCP-bridge paths ADTS AAC, and what
+the mobile apps use is not known. Opus costs no new dependency (its
+decoder and the listener add 64 KB to uvcd). For AAC the choice was among
+decoders that are fixed point and may be linked into anything: the AAC-LC
+decoder of Android 2.2's OpenCORE (PacketVideo, Apache-2.0, as vo-aacenc),
+built without its SBR and parametric stereo, adds 79 KB and about 49 KB
+of heap during a talk. FAAD2 is GPL, Helix is under RealNetworks' licences,
+FDK-AAC is larger and under Fraunhofer's own licence. It is
+fetched from the AOSP mirror's tag `android-2.2.3_r2` (a 60 MB archive for
+3 MB of decoder); `uvc/src/pvaac/` has the two OpenCORE headers it asks
+for. It is old code that reads datagrams from the network: uvcd finds the
+ADTS frames itself and hands the decoder whole frames of a checked length,
+never the stream. uvcd went from 3.12 to 3.27 MB. On the Mac the decoders
+take 0.9 ms (Opus) and 0.2 ms (AAC with resampling) of CPU a second of
+audio; `uvc/build/test_talkback-mipsel` prints the camera's.
+
+**Decision (2026-11-10): talkback is resampled in uvcd to the microphone's
+16 kHz.** One rate for both directions (above). Opus needs no resampler:
+its decoder puts out 16 kHz mono whatever was sent. AAC comes at 22050 Hz
+(or what its ADTS header says, 8 to 48 kHz) and goes through a polyphase
+filter: for 22050 Hz, 320 sets of 32 taps, a Hann-windowed sinc with its
+cutoff at 7.2 kHz, made when the talk starts. A 9.5 kHz tone comes out
+60 dB down, a 1 kHz tone unchanged (`test_talkback`).
+
+**Decision (2026-11-10): the microphone is silent while the speaker
+plays.** The speaker sits next to the microphone, and without an echo
+canceller the talker would hear themselves from the camera's stream a
+second later, at the microphone's full gain. `audio_duck` takes the gain to
+zero over one 64 ms frame while talkback plays and for 300 ms after its
+last sample, and back the same way: half duplex, as a walkie-talkie. The
+stream's audio track goes on, silent. Lowering the gain by a fixed amount
+instead would leave the echo audible; an echo canceller is the real
+answer and a larger piece of work.
 
 ### Object detector
 
@@ -599,6 +726,60 @@ plain at 128 ([`t20-isp-hardware.md`](t20-isp-hardware.md)). Protect sends
 (clipped pixels 7.8% to 6.5% in the test scene). If Protect keeps its
 cached feature flags until the camera is adopted again, the slider is not
 shown and level 1 stays.
+
+**Decision (2026-11-10): Protect's HDR setting drives Iridix, not its
+`wdr`: Off, Medium at 64, High at 128.** Protect 7 shows a WDR setting only
+in its high frame rate video mode and always sends `wdr: 1`, so the levels
+could not be chosen. Stepped through by hand with the live view open, 32
+looked almost the same as off, and 128 was the one preferred. For a camera
+that reports `hdr` Protect shows HDR with Off, Medium and High: the switch
+is `video.hdrMode` in ChangeVideoSettings, and High is `hdrMode:
+"superHdr"` in the ISP settings (Medium: `"normal"`). Two things a UniFi
+camera does had to be followed
+([`protect-streaming.md`](protect-streaming.md)): uvcd restarts its streams
+when the switch changes, or Protect keeps the camera's image settings
+locked; and it keeps the switch in its state file (`HDR=`), because
+Protect sends it only when it changes.
+
+### Night mode
+
+uvcd switches to night when its exposure figure (log2 of exposure lines x
+gain, plus what the frames still miss of the target luma, x 65536) stays
+above `NIGHT_EXPOSURE`, and back by `DAY_EXPOSURE` with the IR LEDs off
+(`src/daynight.c`). In a dark room on 2026-11-10 it stayed in day mode with
+a grey picture. Four causes, each measured on the camera:
+
+- The figure cannot reach the old threshold. The sensor's most is 1346
+  lines at gain code 79, 1,006,000; a dark room read 1,070,000 with HDR on
+  and 1,190,000 to 1,198,000 with it off. 1,200,000 came from the vendor
+  ISP's scale, whose figure goes on rising with its digital gain.
+- Iridix lifts the noise of a dark picture to grey: mean luma 56 with it at
+  64 and 16 without, at full gain with the IR LEDs off. The figure is made
+  from that luma, so it read less dark than it was.
+- Protect's brightness and contrast are an offset and a gain on the same
+  luma. With brightness lowered auto exposure raised the gain to make up
+  for it, and the figure passed the threshold with the room light on.
+- Auto exposure skipped an all-black frame and kept the last figure: a
+  covered lens could not read as dark. Five such frames in a row now count
+  as dark.
+
+**Decision (2026-11-10): `NIGHT_EXPOSURE` is 1,070,000**, one stop above the
+sensor's most: night when full exposure and gain reach less than half of
+the target luma. `DAY_EXPOSURE` stays 800,000. A room with one lamp read
+975,000 in day mode, at gain code 69.
+
+**Decision (2026-11-10): Iridix fades with the analog gain**, all of the
+chosen strength up to 2x (gain code 16), none from 16x (code 64), set by
+auto exposure at every step. Dark pictures stay dark, and the HDR setting
+keeps its effect where there is light for it.
+
+**Decision (2026-11-10): auto exposure and day/night go by the scene's luma,
+before Protect's brightness and contrast.** uvcd reads the two controls back
+and undoes them on the measured mean (`scene_luma`). The sliders now change
+the picture and not the exposure.
+
+With `LOG_LEVEL=3` uvcd logs the figure, the exposure, the gain and the mean
+luma every 10 s.
 
 ### Snapshot buffers
 
@@ -807,7 +988,20 @@ but see the JFFS2 risk below.
    channel. Then `test_audio` (uvcd's path: high-pass, gain, AAC) and
    `ffmpeg -i /tmp/audio.aac`: a quiet room near -46 dBFS, no DC. Finally
    listen in Protect: room sound audible, voices clear, not slowed.
-8. **Back to OpenMiko's kernel** once, with the vendor-kernel `demo.bin` and
+8. **Speaker** (needs a camera with its speaker connected, or a scope on
+   the codec's output and a meter on PB31): `cat /proc/asound/pcm` must
+   show "playback 1 : capture 1". With uvcd running (the microphone open at
+   16 kHz) `audioplay tone 1000 3 0.25`: a 1 kHz tone for 3 s, no loud pop
+   at either end, uvcd's audio uninterrupted; GPIO 63 high while it plays
+   and low after (`/sys/kernel/debug/gpio`). `audioplay tone 1000 3 0.25
+   48000` must sound the same (the OSS layer resamples to 16 kHz). With
+   uvcd stopped, `audioplay tone 440 2 0.25 8000` and `48000`: the pitch
+   must not change with the rate. Failures to report: silence with GPIO 63
+   high (the DAC sequence or the channel), with it low (the DAPM route),
+   half or double pitch (the AIC's mono-to-stereo), no card at all (the
+   amplifier module or the routing names; then the microphone is gone
+   too).
+9. **Back to OpenMiko's kernel** once, with the vendor-kernel `demo.bin` and
    the setup button, to prove the way back; and this kernel's `demo.bin` the
    same way, which a new camera's install needs (`make-sdcard.sh`).
 

@@ -49,6 +49,7 @@ struct biquad {
 static struct biquad hp[2];
 static float env, release;  // the limiter's peak envelope and its decay a sample
 static volatile int volume = 100;
+static volatile int ducked;
 
 struct aframe {
     int64_t index;  // frame number since the start, -1: empty
@@ -112,6 +113,8 @@ static int16_t process(int16_t in, float gain) {
 
 void audio_set_volume(int v) { volume = v < 0 ? 0 : v > 100 ? 100 : v; }
 
+void audio_duck(int on) { ducked = on; }
+
 static int encoder_open(void) {
     VO_CODEC_INIT_USERDATA user = {.memflag = VO_IMF_USERMEMOPERATOR, .memData = &mem};
     AACENC_PARAM p = {.sampleRate = RATE, .bitRate = BITRATE, .nChannels = 1, .adtsUsed = 0};
@@ -139,6 +142,7 @@ static void *audio_main(void *arg) {
     static struct oframe packets[FRAME / OPUS_FRAME + 1];
     int64_t index = 0, oindex = 0;
     int carried = 0;
+    float last_gain = 0;
     while (running) {
         size_t got = 0;
         while (got < sizeof(stereo) && running) {
@@ -155,10 +159,13 @@ static void *audio_main(void *arg) {
         // The last sample was taken about now: the frame's start follows.
         // Smoothed, as reads come back late by a varying amount.
         int64_t start = mono_ms() - (index + 1) * FRAME_MS;
-        int v = volume;
+        int v = ducked ? 0 : volume;
         float gain = v ? powf(10, GAIN_MAX_DB * v / 100.0f / 20) : 0;
+        // A change of gain is spread over the frame: a step would click
+        float step = (gain - last_gain) / FRAME;
         for (int i = 0; i < FRAME; i++)
-            mono[i] = process(stereo[2 * i + 1], gain);
+            mono[i] = process(stereo[2 * i + 1], last_gain += step);
+        last_gain = gain;
         struct aframe f = {.index = index};
         f.len = encode(mono, f.data);
         // The same samples in 20 ms Opus packets: 3 or 4 a read
@@ -308,6 +315,7 @@ size_t audio_opus_next(int64_t *next, int64_t t_ms, uint8_t *out) {
 
 int audio_start(int with_opus) { return -1; }
 void audio_set_volume(int volume) {}
+void audio_duck(int on) {}
 void audio_stop(void) {}
 size_t audio_frame_at(int64_t t_ms, uint8_t *out) { return 0; }
 size_t audio_frame_next(int64_t *next, int64_t t_ms, uint8_t *out) { return 0; }

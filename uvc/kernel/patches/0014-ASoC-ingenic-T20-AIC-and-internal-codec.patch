@@ -6,9 +6,13 @@ and playback dividers); its internal codec is the I2S master but runs on the
 AIC's system clock, so the AIC selects it as internal (AICFR bit 7) and
 outputs the system clock in every mode.
 
-The codec driver covers the microphone ADC: power-up and microphone
-sequences from Ingenic's GPL-2.0 T10/T20 OSS driver, sample rates 8-96 kHz,
-the PGA and the 20 dB boost as controls.
+The codec driver covers the microphone ADC and the DAC: power-up,
+microphone and speaker sequences from Ingenic's GPL-2.0 T10/T20 OSS driver,
+sample rates 8-96 kHz, the PGA and the 20 dB boost as controls. Playback is
+mono (the AIC sends the sample in both channels), with the output volume
+and a switch as controls; the DAC is a DAPM widget, so that a board's
+speaker amplifier goes on after it and off before it. The ADC and the DAC
+share the sample rate.
 ---
 diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
 index 91ac99bc3..6fab220cf 100644
@@ -24,7 +28,7 @@ index 91ac99bc3..6fab220cf 100644
 +	depends on OF
 +	select REGMAP_MMIO
 +	help
-+	  The audio codec inside the Ingenic T20 SoC: its microphone ADC.
++	  The audio codec inside the Ingenic T20 SoC: microphone ADC and DAC.
 +
 +	  This driver can also be built as a module. If so, the module
 +	  will be called snd-soc-t20-codec.
@@ -57,17 +61,19 @@ new file mode 100644
 index 000000000..606689488
 --- /dev/null
 +++ b/sound/soc/codecs/t20-codec.c
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,434 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Ingenic T20 internal audio codec: the microphone ADC.
++ * Ingenic T20 internal audio codec: the microphone ADC and the DAC.
 + *
 + * The codec is memory mapped next to the AIC and is its I2S master: it makes
 + * the bit and frame clocks from the AIC's system clock (256 fs). The register
-+ * names and the power-up and microphone sequences are from Ingenic's GPL-2.0
-+ * OSS driver for the T10/T20 codec (jz_t10_codec.c, Copyright (c) Ingenic
-+ * Semiconductor Co., Ltd.); the ASoC driver around them is new. The DAC
-+ * (speaker) side is not supported yet.
++ * names and the power-up, microphone and speaker sequences are from Ingenic's
++ * GPL-2.0 OSS driver for the T10/T20 codec (jz_t10_codec.c, Copyright (c)
++ * Ingenic Semiconductor Co., Ltd.); the ASoC driver around them is new.
++ *
++ * The ADC and the DAC share the sample rate (one CSRR, one system clock): a
++ * second stream gets the rate of the first.
 + */
 +
 +#include <linux/bitfield.h>
@@ -113,8 +119,15 @@ index 000000000..606689488
 +#define CAMPCR_AMP	BIT(5)
 +#define CAMPCR_CLK	BIT(6)
 +#define CAMPCR_VREF	BIT(7)
-+#define CODEC_CHCR	0x9c	/* precharge (bits 7:6), DAC volume */
-+#define CHCR_PRECHARGE	GENMASK(7, 6)
++#define CODEC_CAR	0x94	/* DAC power */
++#define CAR_DAC		GENMASK(3, 0)	/* four stages, bit 3 first */
++#define CAR_VREF	BIT(5)
++#define CAR_CURRENT	BIT(6)
++#define CODEC_CHR	0x98	/* output driver: three stages, bit 7 first */
++#define CODEC_CHCR	0x9c	/* output volume, pop control */
++#define CHCR_VOLUME	GENMASK(4, 0)
++#define CHCR_VOLUME_DEFAULT 0x18
++#define CHCR_POP	GENMASK(7, 6)	/* 1: precharge, 2: playing */
 +#define CODEC_CCR	0xa0	/* reference ramp */
 +#define CCR_RAMP	GENMASK(6, 0)
 +#define CCR_EN		BIT(7)
@@ -126,6 +139,7 @@ index 000000000..606689488
 +	struct device *dev;
 +	struct regmap *regmap;
 +	struct clk *mclk;
++	unsigned int rate[2];	/* of each stream with parameters set, or 0 */
 +};
 +
 +/* CSRR codes 7..0: 8, 12, 16, 24, 32, 44.1, 48, 96 kHz */
@@ -153,7 +167,7 @@ index 000000000..606689488
 +	regmap_write(map, CODEC_CDCR1, CDCR1_I2S);
 +	regmap_write(map, CODEC_CDCR2, CDCR2_DEFAULT);
 +
-+	regmap_update_bits(map, CODEC_CHCR, CHCR_PRECHARGE, FIELD_PREP(CHCR_PRECHARGE, 1));
++	regmap_update_bits(map, CODEC_CHCR, CHCR_POP, FIELD_PREP(CHCR_POP, 1));
 +	msleep(20);
 +	regmap_update_bits(map, CODEC_CCR, CCR_EN, CCR_EN);
 +	msleep(20);
@@ -193,21 +207,75 @@ index 000000000..606689488
 +			   CAMPCR_VREF | CAMPCR_CLK | CAMPCR_AMP, 0);
 +}
 +
++/*
++ * The DAC and the output driver on, stage by stage against the pop (the
++ * vendor's order and its 10 ms between writes). The speaker amplifier is
++ * the board's: DAPM switches it on after this and off before the DAC.
++ */
++static int t20_codec_dac_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
++			       int event)
++{
++	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct t20_codec *codec = snd_soc_component_get_drvdata(component);
++	struct regmap *map = codec->regmap;
++	int i;
++
++	if (event == SND_SOC_DAPM_POST_PMD) {
++		regmap_update_bits(map, CODEC_CAR, CAR_DAC, 0);
++		return 0;
++	}
++
++	regmap_update_bits(map, CODEC_CAACR, CAACR_CURRENT | CAACR_BIAS_EN,
++			   CAACR_CURRENT | CAACR_BIAS_EN);
++	fsleep(10000);
++	regmap_update_bits(map, CODEC_CAR, CAR_CURRENT, CAR_CURRENT);
++	fsleep(10000);
++	regmap_update_bits(map, CODEC_CAR, CAR_VREF, CAR_VREF);
++	fsleep(10000);
++	regmap_update_bits(map, CODEC_CHCR, CHCR_POP, FIELD_PREP(CHCR_POP, 2));
++	fsleep(10000);
++	for (i = 3; i >= 0; i--) {
++		regmap_update_bits(map, CODEC_CAR, BIT(i), BIT(i));
++		fsleep(10000);
++	}
++	for (i = 7; i >= 5; i--) {
++		regmap_update_bits(map, CODEC_CHR, BIT(i), BIT(i));
++		fsleep(10000);
++	}
++	return 0;
++}
++
 +/* DAI */
 +
 +static int t20_codec_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 +{
 +	struct t20_codec *codec = snd_soc_component_get_drvdata(dai->component);
++	unsigned int other;
 +	int ret;
 +
 +	ret = snd_pcm_hw_constraint_list(substream->runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
 +					 &t20_codec_rate_list);
 +	if (ret)
 +		return ret;
++	/*
++	 * One rate register and one system clock for the ADC and the DAC:
++	 * the second stream gets the first one's rate. Not the DAI's
++	 * symmetric_rate: with it the core refuses to set a stream's
++	 * parameters a second time at another rate, which the OSS layer
++	 * does at every ioctl.
++	 */
++	other = codec->rate[!substream->stream];
++	if (other) {
++		ret = snd_pcm_hw_constraint_single(substream->runtime,
++						   SNDRV_PCM_HW_PARAM_RATE, other);
++		if (ret < 0)
++			return ret;
++	}
 +	ret = clk_prepare_enable(codec->mclk);
 +	if (ret)
 +		return ret;
-+	t20_codec_adc_on(codec);
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
++		t20_codec_adc_on(codec);
 +	return 0;
 +}
 +
@@ -215,7 +283,9 @@ index 000000000..606689488
 +{
 +	struct t20_codec *codec = snd_soc_component_get_drvdata(dai->component);
 +
-+	t20_codec_adc_off(codec);
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE)
++		t20_codec_adc_off(codec);
++	codec->rate[substream->stream] = 0;
 +	clk_disable_unprepare(codec->mclk);
 +}
 +
@@ -224,7 +294,11 @@ index 000000000..606689488
 +{
 +	struct t20_codec *codec = snd_soc_component_get_drvdata(dai->component);
 +	unsigned int rate = params_rate(params), i, len;
++	unsigned int other = codec->rate[!substream->stream];
 +	int ret;
++
++	if (other && other != rate)
++		return -EINVAL;
 +
 +	for (i = 0; i < ARRAY_SIZE(t20_codec_rates); i++)
 +		if (t20_codec_rates[i] == rate)
@@ -246,13 +320,20 @@ index 000000000..606689488
 +		return -EINVAL;
 +	}
 +
-+	/* The codec runs on the AIC's system clock: 256 fs */
++	/*
++	 * The codec runs on the AIC's system clock: 256 fs. With the other
++	 * stream set up this changes nothing: the rate is the same.
++	 */
 +	ret = clk_set_rate(codec->mclk, rate * 256);
 +	if (ret) {
 +		dev_err(codec->dev, "system clock %u Hz: %d\n", rate * 256, ret);
 +		return ret;
 +	}
 +	regmap_update_bits(codec->regmap, CODEC_CSRR, CSRR_RATE, FIELD_PREP(CSRR_RATE, i));
++	codec->rate[substream->stream] = rate;
++	/* The DAC interface stays as set at power-up: I2S, 16 bits */
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		return 0;
 +	/*
 +	 * One ADC, in the vendor's mono mode: its samples are in the right
 +	 * channel (the left has a stray copy every 8th frame)
@@ -282,6 +363,17 @@ index 000000000..606689488
 +
 +static struct snd_soc_dai_driver t20_codec_dai = {
 +	.name = "t20-codec",
++	/*
++	 * One DAC. Mono, as the vendor plays: the AIC then sends the sample
++	 * in both channels, whichever the DAC takes.
++	 */
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 1,
++		.rates = SNDRV_PCM_RATE_8000_96000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
 +	.capture = {
 +		.stream_name = "Capture",
 +		.channels_min = 2,
@@ -302,6 +394,28 @@ index 000000000..606689488
 +	SOC_SINGLE_TLV("Mic Capture Volume", CODEC_CACR2, 0, 31, 0, t20_codec_gain_tlv),
 +	SOC_SINGLE_TLV("Mic Boost Capture Volume", CODEC_CMICCR, 5, 1, 0,
 +		       t20_codec_boost_tlv),
++	/* 0-31, the vendor's range; its driver gives no scale */
++	SOC_SINGLE("Master Playback Volume", CODEC_CHCR, 0, 31, 0),
++};
++
++/*
++ * "Master Playback Switch": no mute bit is known, so off takes the DAC out
++ * of the path and DAPM powers it and the amplifier down. Virtual and
++ * inverted: on until switched off.
++ */
++static const struct snd_kcontrol_new t20_codec_master_switch =
++	SOC_DAPM_SINGLE("Playback Switch", SND_SOC_NOPM, 0, 1, 1);
++
++static const struct snd_soc_dapm_widget t20_codec_dapm_widgets[] = {
++	SND_SOC_DAPM_DAC_E("DAC", "Playback", SND_SOC_NOPM, 0, 0, t20_codec_dac_event,
++			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
++	SND_SOC_DAPM_SWITCH("Master", SND_SOC_NOPM, 0, 0, &t20_codec_master_switch),
++	SND_SOC_DAPM_OUTPUT("HPOUT"),
++};
++
++static const struct snd_soc_dapm_route t20_codec_dapm_routes[] = {
++	{ "Master", "Playback Switch", "DAC" },
++	{ "HPOUT", NULL, "Master" },
 +};
 +
 +static int t20_codec_probe(struct snd_soc_component *component)
@@ -316,6 +430,7 @@ index 000000000..606689488
 +	/* The vendor's defaults: +10.5 dB and the 20 dB boost */
 +	regmap_update_bits(codec->regmap, CODEC_CACR2, CACR2_GAIN, 0x13);
 +	regmap_update_bits(codec->regmap, CODEC_CMICCR, CMICCR_BST_20DB, CMICCR_BST_20DB);
++	regmap_update_bits(codec->regmap, CODEC_CHCR, CHCR_VOLUME, CHCR_VOLUME_DEFAULT);
 +	clk_disable_unprepare(codec->mclk);
 +	return 0;
 +}
@@ -324,6 +439,10 @@ index 000000000..606689488
 +	.probe = t20_codec_probe,
 +	.controls = t20_codec_controls,
 +	.num_controls = ARRAY_SIZE(t20_codec_controls),
++	.dapm_widgets = t20_codec_dapm_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(t20_codec_dapm_widgets),
++	.dapm_routes = t20_codec_dapm_routes,
++	.num_dapm_routes = ARRAY_SIZE(t20_codec_dapm_routes),
 +	.idle_bias_on = 1,
 +	.endianness = 1,
 +};
@@ -389,7 +508,15 @@ index 517619531..9e1f3e4e3 100644
  #define JZ_AIC_CONF_OVERFLOW_PLAY_LAST	BIT(6)
  #define JZ_AIC_CONF_INTERNAL_CODEC	BIT(5)
  #define JZ_AIC_CONF_I2S			BIT(4)
-@@ -72,6 +73,11 @@ struct i2s_soc_info {
+@@ -39,6 +40,7 @@
+ #define JZ_AIC_CONF_SYNC_CLK_MASTER	BIT(1)
+ #define JZ_AIC_CONF_ENABLE		BIT(0)
+ 
++#define JZ_AIC_CTRL_OUTPUT_CHANNELS	GENMASK(26, 24)
+ #define JZ_AIC_CTRL_OUTPUT_SAMPLE_SIZE	GENMASK(21, 19)
+ #define JZ_AIC_CTRL_INPUT_SAMPLE_SIZE	GENMASK(18, 16)
+ #define JZ_AIC_CTRL_ENABLE_RX_DMA	BIT(15)
+@@ -72,6 +74,11 @@ struct i2s_soc_info {
  	struct reg_field field_i2sdiv_playback;
  
  	bool shared_fifo_flush;
@@ -401,7 +528,7 @@ index 517619531..9e1f3e4e3 100644
  };
  
  struct jz4740_i2s {
-@@ -195,6 +201,9 @@ static int jz4740_i2s_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
+@@ -195,6 +202,9 @@ static int jz4740_i2s_set_fmt(struct snd_soc_dai *dai,
  		return -EINVAL;
  	}
  
@@ -411,7 +538,25 @@ index 517619531..9e1f3e4e3 100644
  	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
  	case SND_SOC_DAIFMT_MSB:
  		format |= JZ_AIC_I2S_FMT_MSB;
-@@ -415,6 +424,15 @@ static const struct i2s_soc_info jz4780_i2s_soc_info = {
+@@ -287,6 +297,17 @@ static int jz4740_i2s_hw_params(struct snd_pcm_substre
+ 		else
+ 			ctrl &= ~JZ_AIC_CTRL_MONO_TO_STEREO;
+ 
++		/*
++		 * The T20 takes this many samples a frame from the FIFO, two
++		 * after reset: mono then plays at twice the rate, every
++		 * other sample
++		 */
++		if (i2s->soc_info->internal_codec_sysclk) {
++			ctrl &= ~JZ_AIC_CTRL_OUTPUT_CHANNELS;
++			ctrl |= FIELD_PREP(JZ_AIC_CTRL_OUTPUT_CHANNELS,
++					   params_channels(params) - 1);
++		}
++
+ 		div_field = i2s->field_i2sdiv_playback;
+ 		i2sdiv_max = GENMASK(i2s->soc_info->field_i2sdiv_playback.msb,
+ 				     i2s->soc_info->field_i2sdiv_playback.lsb);
+@@ -415,6 +436,15 @@ static const struct i2s_soc_info jz4780_i2s_soc_info =
  	.field_i2sdiv_playback	= REG_FIELD(JZ_REG_AIC_CLK_DIV, 0, 3),
  };
  
@@ -427,7 +572,7 @@ index 517619531..9e1f3e4e3 100644
  static int jz4740_i2s_suspend(struct snd_soc_component *component)
  {
  	struct jz4740_i2s *i2s = snd_soc_component_get_drvdata(component);
-@@ -464,7 +482,9 @@ static int jz4740_i2s_probe(struct snd_soc_component *component)
+@@ -464,7 +494,9 @@ static int jz4740_i2s_probe(struct snd_soc_component *
  
  	regmap_write(i2s->regmap, JZ_REG_AIC_CONF,
  		     JZ_AIC_CONF_OVERFLOW_PLAY_LAST |
@@ -438,7 +583,7 @@ index 517619531..9e1f3e4e3 100644
  
  	regmap_field_write(i2s->field_rx_fifo_thresh, 7);
  	regmap_field_write(i2s->field_tx_fifo_thresh, 8);
-@@ -494,6 +514,7 @@ static const struct of_device_id jz4740_of_matches[] = {
+@@ -494,6 +526,7 @@ static const struct of_device_id jz4740_of_matches[] =
  	{ .compatible = "ingenic,jz4770-i2s", .data = &jz4770_i2s_soc_info },
  	{ .compatible = "ingenic,jz4780-i2s", .data = &jz4780_i2s_soc_info },
  	{ .compatible = "ingenic,x1000-i2s", .data = &x1000_i2s_soc_info },

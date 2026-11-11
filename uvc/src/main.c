@@ -21,6 +21,7 @@
 #include "manage.h"
 #include "objects.h"
 #include "source.h"
+#include "talkback.h"
 #include "tls.h"
 #include "util.h"
 
@@ -93,6 +94,7 @@ static void *signal_main(void *arg) {
     board_watchdog_stop();
     avclient_stop(3000);
     daynight_stop();
+    talkback_stop();
     capture_stop();
     _exit(0);
 }
@@ -130,7 +132,7 @@ int main(int argc, char **argv) {
     pthread_create(&sig_thread, NULL, signal_main, &stop_set);
 
     board_led_connected(0);
-    isp_init();
+    isp_init(cfg.hdr);
     struct source *lop = &hi;
     if (cfg.capture) {
         source_init(&hi, "capture:hi");
@@ -149,6 +151,8 @@ int main(int argc, char **argv) {
             lop = &lo;
         }
     }
+    // The speaker is the camera's; without it none is reported to Protect
+    cfg.talkback = cfg.talkback && cfg.capture && talkback_start() == 0;
     // Resolutions go into the adoption handshake, so learn them first.
     while (source_wait_ready(&hi, 10000) < 0 || source_wait_ready(lop, 10000) < 0)
         log_warn("waiting for H.264 from %s / %s", hi.path, lop->path);

@@ -117,6 +117,9 @@ static void *daynight_main(void *arg) {
             int shift = lux ? (custom - 2) * CUSTOM_STEP : 0;
             int night_exp = cfg->night_exposure - shift, day_exp = cfg->day_exposure - shift;
             int e = now - switched < SETTLE_MS ? -1 : exposure();
+            if (e >= 0 && now / 1000 % 10 == 0)
+                log_debug("daynight: %s, exposure %d (night above %d, day below %d)",
+                          night ? "night" : "day", e, night_exp, day_exp);
             if (e < 0) {
                 // settling or unreadable
             } else if (!night) {

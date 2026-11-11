@@ -429,6 +429,33 @@ Xiaomi Dafang tree's `sound/oss/jzsound`, `soc-t20` headers).
 - The one ADC's samples are in the right I2S channel; the left channel has
   a copy of every 8th sample and zeros between (in mono mode as in stereo):
   the vendor sums the two in software, we take the right one.
+- Speaker (from the vendor's `codec_set_speaker` and `codec_turn_off`;
+  written into `t20-codec` 2026-11-10, not yet run): CAACR (0x84) bits 7:6
+  set (the ADC side's current source and bias, here too); CAR (0x94) bit 6
+  current source, bit 5 reference voltage; CHCR (0x9c) bits 7:6 = 2 (pop
+  control; 1 is the power-up's precharge); CAR bits 3, 2, 1, 0 in turn (the
+  DAC); CHR (0x98) bits 7, 6, 5 in turn (the output driver, "HP OUT"); 10
+  ms after every write. Volume: CHCR bits 4:0, 0-31, the vendor's default
+  0x18; no scale given. Off: CAR bits 3:0 cleared, the rest left. The
+  vendor's driver has a DAC mute command that does nothing: no mute bit is
+  known. CDCR1 (0x10) and CDCR2 (0x14), the DAC's interface, stay at the
+  power-up's 0x10 and 0x0e (I2S, 16 bits) at every rate.
+- The vendor plays mono with the AIC's mono-to-stereo bit (AICCR bit 11)
+  and its channel field (AICCR 26:24) at 0; for stereo it sets the field to
+  1. Mainline `jz4740-i2s` sets the bit and leaves the field, which is 1
+  after reset (AICCR read 0x0109c803 while playing mono). Measured on the
+  camera (2026-11-10): with the field at 1 the AIC takes two samples a
+  frame from the FIFO, mono-to-stereo bit or not: the playback pointer ran
+  at 32368 frames a second for a 16 kHz stream, and a 440 Hz tone came out
+  at 880 Hz; with the field cleared, 16192 a second and 440 Hz. Patch 0014
+  sets it to channels - 1 for the T20. Which I2S channel the one DAC takes
+  is not known; mono does not need to know.
+- Speaker amplifier enable on the Wyze Cam v2: PB31 (GPIO 63), high = on.
+  Three sources agree: the vendor `bull/board.h` (`GPIO_SPEAKER_EN
+  GPIO_PB(31)`, level 1), the vendor's audio module's defaults
+  (`spk_gpio = GPIO_PB(31)`, `spk_level = 1`), and the camera's U-Boot,
+  which names GPIO 63 `SPK_able_gpio` and leaves it low. The vendor raises
+  it after the DAC sequence and lowers it after switching the DAC off.
 
 ## CPU: FPU and memory timing (measured 2026-11-10)
 

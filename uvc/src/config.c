@@ -35,7 +35,7 @@ static void defaults(struct config *c) {
     // Measured on a jxf22 Wyze Cam v2 (see daynight.h): day mode reads
     // ~450k in a lit room and 1.2M+ covered; night mode without IR LEDs
     // 0.9M+ covered.
-    c->night_exposure = 1200000;
+    c->night_exposure = 1070000;
     c->day_exposure = 800000;
     c->watchdog = 60;
     SET(detect_model, "/rom/uvc/models/yolo-fastest-1.1");
@@ -47,7 +47,9 @@ static void defaults(struct config *c) {
     c->lo_width = 640;
     c->lo_height = 360;
     c->fps = 25;
+    c->hdr = 1;
     c->audio = 2;
+    c->talkback = 1;
     c->allow_reboot = 1;
 }
 
@@ -103,8 +105,10 @@ static void set_key(struct config *c, const char *k, const char *v) {
     else if (!strcmp(k, "DETECT_MODEL")) SET(detect_model, v);
     else if (!strcmp(k, "FPS")) c->fps = atoi(v);
     else if (!strcmp(k, "AUDIO")) c->audio = atoi(v);
+    else if (!strcmp(k, "TALKBACK")) c->talkback = atoi(v);
     else if (!strcmp(k, "ALLOW_REBOOT")) c->allow_reboot = atoi(v);
     else if (!strcmp(k, "ADOPTED")) c->adopted = atoi(v);
+    else if (!strcmp(k, "HDR")) c->hdr = atoi(v);
     else if (!strcmp(k, "LOG_LEVEL")) log_level = atoi(v);
     else log_warn("unknown config key %s", k);
 }
@@ -228,8 +232,8 @@ int config_save_state(const struct config *c) {
     }
     fprintf(fp,
             "ADOPTED=%d\nNVR_HOST=%s\nNVR_PORT=%d\nADOPTION_TOKEN=%s\nPASSWORD_HASH=%s\n"
-            "UPDATED_FW_VERSION=%s\n",
-            c->adopted, c->nvr, c->nvr_port, c->token, c->password_hash, c->fw_updated);
+            "UPDATED_FW_VERSION=%s\nHDR=%d\n",
+            c->adopted, c->nvr, c->nvr_port, c->token, c->password_hash, c->fw_updated, c->hdr);
     fflush(fp);
     fsync(fileno(fp));
     fclose(fp);

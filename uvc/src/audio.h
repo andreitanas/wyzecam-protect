@@ -13,6 +13,9 @@ void audio_stop(void);
 
 // Protect's microphone volume, 0 (silence) to 100 (the most gain)
 void audio_set_volume(int volume);
+// The speaker is playing (talkback.c): the microphone, which sits next to
+// it, is silent meanwhile. There is no echo canceller.
+void audio_duck(int on);
 
 // The raw AAC frame (no ADTS header) captured at monotonic time t_ms: its
 // length, or 0 if there is none (not yet encoded, gone from the buffer, or

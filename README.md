@@ -22,7 +22,8 @@ This is not a product of, or endorsed by, Wyze or Ubiquiti.
 It runs on one Wyze Cam v2 (JX-F22 sensor), every day, with UniFi Protect on
 a UniFi OS console. `docs/kernel-modern.md` has the full state. Known gaps:
 
-- The speaker is not driven: no talkback.
+- Talkback (Protect's talk button on the camera's speaker) is written, in
+  the kernel and in uvcd, and has not run on a camera yet.
 - Night mode switches the IR filter and LEDs, but its switching points have
   not been checked in a dark room yet.
 - The JX-F23 sensor (later Wyze Cam v2 units) has a driver table and has not

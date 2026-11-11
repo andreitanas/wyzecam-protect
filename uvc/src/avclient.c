@@ -17,6 +17,7 @@
 #include "manage.h"
 #include "objects.h"
 #include "stream.h"
+#include "talkback.h"
 #include "util.h"
 #include "ws.h"
 
@@ -124,14 +125,16 @@ static cJSON *feature_flags(void) {
     cJSON_AddItemToObject(f, "videoCodecs", str_array(h264, 1));
     cJSON_AddItemToObject(f, "audioCodecs", str_array(aac, cfg->audio > 1 ? 2 : 1));
     cJSON_AddItemToObject(f, "audioStyle", str_array(nature, 1));
-    BOOL(f, "hasHdr", 0);
-    BOOL(f, "hasWdr", 1); // the ISP's Iridix (src/capture_v4l2.c)
-    BOOL(f, "hasMic", 1);
-    BOOL(f, "hasSpeaker", 0);
-    BOOL(f, "hasInfrared", 1);
-    BOOL(f, "hasMotionZones", 1);
-    BOOL(f, "hasPrivacyMask", 0);
-    BOOL(f, "isPtz", 0);
+    // Protect's HDR switch: the ISP's Iridix (src/capture_v4l2.c)
+    BOOL(f, "hdr", 1);
+    // Its status light switch (board.c), night mode (daynight.c) and the IR LEDs
+    BOOL(f, "ledStatus", 1);
+    BOOL(f, "truedaynight", 1);
+    BOOL(f, "ledIR", 1);
+    // Protect's hasSpeaker (the talk button) is this key, and its speaker
+    // volume slider the next (docs/protect-streaming.md, Talkback)
+    BOOL(f, "speaker", cfg->talkback);
+    BOOL(f, "adjustableSpeakerVolume", cfg->talkback);
     // Protect stores these as null unless advertised, and ds (Protect 7.3's
     // device service) then fails to deserialize the camera's featureFlags
     // when handling its events (hotplug is a required struct). Shapes and
@@ -246,16 +249,50 @@ static cJSON *network_status(void) {
     return p;
 }
 
+static int speaker_enabled = 1, speaker_volume = 100; // Protect's speaker settings
+
 static cJSON *sound_led_settings(void) {
     cJSON *p = cJSON_CreateObject();
     NUM(p, "ledFaceAlwaysOnWhenManaged", 1);
     NUM(p, "ledFaceEnabled", led_enabled);
-    NUM(p, "speakerEnabled", 0);
-    NUM(p, "speakerVolume", 100);
+    NUM(p, "speakerEnabled", cfg->talkback && speaker_enabled);
+    NUM(p, "speakerVolume", speaker_volume);
     NUM(p, "systemSoundsEnabled", 0);
     NUM(p, "userLedBlinkPeriodMs", 0);
     STR(p, "userLedColorFg", "blue");
     NUM(p, "userLedOnNoff", 1);
+    return p;
+}
+
+// ChangeTalkbackSettings: which of its two formats Protect's next talk
+// comes in, AAC (an ADTS stream in UDP datagrams, "serverudp") or Opus (RTP,
+// "serverudp-rtp"). Sent at every connection and before a talk that needs
+// the other format. The reply, which Protect stores as the camera's
+// talkbackSettings, is the request back (as uvcd's echo was before it had
+// a speaker), with the format uvcd will take.
+static cJSON *talkback_settings(const cJSON *payload) {
+    const char *fmt = cJSON_GetStringValue(cJSON_GetObjectItem(payload, "typeFmt"));
+    const cJSON *rate = cJSON_GetObjectItem(payload, "samplingRate");
+    int opus = fmt && !strcmp(fmt, "opus");
+    if (cfg->talkback)
+        talkback_format(opus);
+    cJSON *p = cJSON_CreateObject();
+    STR(p, "typeFmt", opus ? "opus" : "aac");
+    STR(p, "typeIn", opus ? "serverudp-rtp" : "serverudp");
+    STR(p, "bindAddr", "0.0.0.0");
+    NUM(p, "bindPort", TALKBACK_PORT);
+    // No sender is turned away (a UniFi camera answers "" and 0 here;
+    // Protect sends, and took back, null)
+    for (int i = 0; i < 2; i++) {
+        const char *key = i ? "filterPort" : "filterAddr";
+        const cJSON *v = cJSON_GetObjectItem(payload, key);
+        cJSON_AddItemToObject(p, key, v ? cJSON_Duplicate(v, 1) : cJSON_CreateNull());
+    }
+    NUM(p, "channels", 1);
+    // The sender's rate, not ours: both decoders take what comes
+    NUM(p, "samplingRate", cJSON_IsNumber(rate) ? rate->valueint : opus ? 24000 : 22050);
+    NUM(p, "bitsPerSample", 16);
+    NUM(p, "quality", 100);
     return p;
 }
 
@@ -334,7 +371,7 @@ static cJSON *video_settings(void) {
 
     cJSON *v = OBJ(p, "video");
     BOOL(v, "enableHrd", 0);
-    NUM(v, "hdrMode", 0);
+    NUM(v, "hdrMode", isp_hdr());
     BOOL(v, "lowDelay", 0);
     STR(v, "videoMode", "default");
     STR(v, "videoCodec", "h264");
@@ -392,6 +429,31 @@ static void change_video_settings(cJSON *payload) {
         log_info("audio: microphone volume %d", mic_volume);
     }
     cJSON *video = cJSON_GetObjectItem(payload, "video");
+    cJSON *hdr = cJSON_GetObjectItem(video, "hdrMode");
+    if (cJSON_IsNumber(hdr) || cJSON_IsBool(hdr)) {
+        int on = cJSON_IsNumber(hdr) ? hdr->valueint != 0 : cJSON_IsTrue(hdr);
+        int changed = on != isp_hdr();
+        isp_set_hdr(on);
+        if (changed) {
+            log_info("Protect: HDR %s", on ? "on" : "off");
+            cfg->hdr = on;
+            config_save_state(cfg);
+            // A UniFi camera restarts its video for this, and Protect
+            // keeps the camera's image settings locked (its
+            // videoReconfigurationInProgress) until the streams come anew
+            for (int i = 0; i < 3; i++) {
+                struct stream *st = &streams[i];
+                if (!st->running)
+                    continue;
+                char name[sizeof(st->name)], host[sizeof(st->host)];
+                int port = st->port;
+                snprintf(name, sizeof(name), "%s", st->name);
+                snprintf(host, sizeof(host), "%s", st->host);
+                stream_stop(st);
+                stream_start(st, name, host, port);
+            }
+        }
+    }
     for (int i = 0; i < 3 && video; i++) {
         cJSON *ch = cJSON_GetObjectItem(video, streams[i].channel);
         cJSON *ser = cJSON_GetObjectItem(ch, "avSerializer");
@@ -575,7 +637,20 @@ static int handle(const char *text) {
             led_enabled = cJSON_IsNumber(led) ? led->valueint != 0 : cJSON_IsTrue(led);
             board_led_enable(led_enabled);
         }
+        // The speaker: Protect's speakerSettings.isEnabled and .speakerVolume
+        const cJSON *on = cJSON_GetObjectItemCaseSensitive(payload, "speakerEnabled");
+        const cJSON *vol = cJSON_GetObjectItemCaseSensitive(payload, "speakerVolume");
+        if (cJSON_IsNumber(on) || cJSON_IsBool(on))
+            speaker_enabled = cJSON_IsNumber(on) ? on->valueint != 0 : cJSON_IsTrue(on);
+        if (cJSON_IsNumber(vol))
+            speaker_volume = vol->valueint < 0 ? 0 : vol->valueint > 100 ? 100 : vol->valueint;
+        if (cfg->talkback && (on || vol)) {
+            talkback_volume(speaker_enabled, speaker_volume);
+            log_info("talkback: speaker %s, volume %d", speaker_enabled ? "on" : "off", speaker_volume);
+        }
         res = sound_led_settings();
+    } else if (!strcmp(fn, "ChangeTalkbackSettings")) {
+        res = talkback_settings(payload);
     } else if (!strcmp(fn, "GetRequest")) {
         get_request(payload);
         res_fn = "GetRequest";

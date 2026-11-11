@@ -27,8 +27,9 @@ patches/      applied in order to Linux v6.18.59:
   0013        T20 VPU JPEG and H.264 encoders, V4L2 mem2mem. Ours (VPU
               sequences and register names from Ingenic's GPL-2.0 drivers,
               the T20 H.264 values in docs/t20-isp-hardware.md); runs.
-  0014        T20 AIC (mainline jz4740-i2s) and internal codec (microphone).
-              Ours (codec sequences from Ingenic's GPL-2.0 OSS driver); runs.
+  0014        T20 AIC (mainline jz4740-i2s) and internal codec (microphone,
+              speaker). Ours (codec sequences from Ingenic's GPL-2.0 OSS
+              driver); the microphone runs, the speaker has not been run.
   0015        dma-jz4780: no oops on the status of a terminated transfer
               (every close of a capture stream). Ours; runs.
 Out of tree:  rtl8189fs (WiFi), jwrdegoede/rtl8189ES_linux 13bbdbc; runs.

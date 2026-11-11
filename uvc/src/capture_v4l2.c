@@ -158,12 +158,35 @@ static unsigned mean_luma(const uint8_t *y, int w, int h, size_t stride) {
     return n ? sum / n : 0;
 }
 
+static void apply_drc(void);
+
+// Protect's brightness and contrast settings are an offset and a gain on
+// the luma the ISP puts out (t20-isp: y x contrast / 128 + 128 - contrast +
+// brightness, full range). Auto exposure and day/night switching go by the
+// luma before them: a darker picture asked for is not a darker scene.
+static int adj_brightness, adj_contrast = 128;
+
+static unsigned scene_luma(unsigned luma) {
+    int c = adj_contrast > 0 ? adj_contrast : 128;
+    int y = ((int)luma - adj_brightness - (128 - c)) * 128 / c;
+    return y < 0 ? 0 : y > 255 ? 255 : y;
+}
+
 // Proportional step on exposure first, analog gain once the exposure is at
 // its maximum, back down the same way (as capture/v4l2grab.c). A gain code
 // is ~0.07 EV (jxf2x_again_log2); half the error a step, against overshoot.
 static void ae_step(unsigned luma) {
-    if (ae.fd < 0 || !luma)
+    if (ae.fd < 0)
         return;
+    // All black: a frame or two when the stream starts, or no light at all,
+    // which must count as dark (day/night switching reads ae.luma)
+    static int black;
+    if (luma)
+        black = 0;
+    else if (++black < 5)
+        return;
+    else
+        luma = 1;
     ae.luma = luma;
     double ratio = (double)AE_TARGET / luma;
     if (ratio > 0.9 && ratio < 1.1)
@@ -180,6 +203,7 @@ static void ae_step(unsigned luma) {
     }
     ctrl_set(ae.fd, V4L2_CID_EXPOSURE, ae.expo);
     ctrl_set(ae.fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
+    apply_drc();
 }
 
 // A gain code's EV: jxf2x's codes step 1/16 within each octave
@@ -202,6 +226,27 @@ static void ae_init(int fd) {
 
 // ISP settings
 
+// Protect's HDR setting, Off, Medium, High (isp.c): Iridix off, at 64 and at
+// 128 (at 32 the change is hard to see), and less of it as the analog gain
+// goes up, none from 16x: in the dark it lifts the noise to a grey picture
+// (mean luma 56 for 16 without it, at full gain), which also kept the
+// exposure figure from ever reading night.
+static void apply_drc(void) {
+    static int ctrl = -1, last = -1;
+    int fd = hi_st.isp;
+    if (ctrl < 0)
+        ctrl = ctrl_by_name(fd, "Dynamic Range Compression");
+    if (!ctrl)
+        return;
+    int full = params.wdr <= 0 ? 0 : params.wdr == 1 ? 64 : 128;
+    // Gain codes are 16 an octave: all of it up to 2x, down to none at 16x
+    int g = ae.fd < 0 ? 0 : ae.gain;
+    int v = g <= 16 ? full : g >= 64 ? 0 : full * (64 - g) / 48 / 8 * 8;
+    if (v != last)
+        ctrl_set(fd, ctrl, v);
+    last = v;
+}
+
 // Protect's 0-100 (50 neutral) onto a control's range around its default
 static int level(int fd, unsigned id, int v) {
     struct v4l2_queryctrl q = {.id = id};
@@ -217,16 +262,18 @@ static void apply_isp(void) {
     int fd = hi_st.isp;
     level(fd, V4L2_CID_BRIGHTNESS, params.brightness);
     level(fd, V4L2_CID_CONTRAST, params.contrast);
+    int b, c;
+    if (ctrl_get(fd, V4L2_CID_BRIGHTNESS, &b) == 0 && ctrl_get(fd, V4L2_CID_CONTRAST, &c) == 0) {
+        adj_brightness = b;
+        adj_contrast = c;
+    }
     // Black and white at night (the IR cut filter is out)
     level(fd, V4L2_CID_SATURATION, night ? 0 : params.saturation);
     level(fd, V4L2_CID_SHARPNESS, params.sharpness);
     level(fd, ctrl_by_name(fd, "Noise Reduction"), params.denoise);
     // Temporal noise reduction follows the same setting (50: the driver's default)
     level(fd, ctrl_by_name(fd, "Temporal Noise Reduction"), params.denoise);
-    // WDR 1-3: Iridix at 32, 64, 128 (128 already flattens the picture)
-    int drc = ctrl_by_name(fd, "Dynamic Range Compression");
-    if (drc)
-        ctrl_set(fd, drc, params.wdr <= 0 ? 0 : 32 << ((params.wdr > 3 ? 3 : params.wdr) - 1));
+    apply_drc();
 }
 
 // Streams
@@ -419,7 +466,7 @@ static void jpeg_encode(unsigned i, const struct v4l2_buffer *ib) {
 // Serve the requests that need this ISP frame (before it goes back)
 static void serve(struct stream *s, unsigned i, const struct v4l2_buffer *ib, unsigned seq) {
     if (s == &lo_st && seq % 2 == 0)
-        ae_step(mean_luma(s->map[i], s->width, s->height, s->bpl));
+        ae_step(scene_luma(mean_luma(s->map[i], s->width, s->height, s->bpl)));
     if (!jpeg_want && !raw_want)
         return;
     pthread_mutex_lock(&req_lock);
@@ -618,6 +665,10 @@ int capture_v4l2_exposure(void) {
     if (!running || ae.fd < 0 || !ae.luma)
         return -1;
     double ev = log2(ae.expo) + gain_ev(ae.gain) + log2((double)AE_TARGET / ae.luma);
+    static int calls;
+    if (calls++ % 10 == 0)
+        log_debug("capture: exposure %d of %d lines, gain code %d of %d, mean luma %u", ae.expo,
+                  ae.expo_max, ae.gain, ae.gain_max, ae.luma);
     return ev < 0 ? 0 : (int)(ev * 65536);
 }
 

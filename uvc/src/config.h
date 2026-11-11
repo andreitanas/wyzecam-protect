@@ -38,8 +38,10 @@ struct config {
     int protect;         // Protect is configured (else only capture runs)
     int fps;
     int audio; // 0: no audio track, 1: AAC, 2: AAC and Opus
+    int talkback; // the speaker plays what Protect's users say (talkback.h)
     int allow_reboot;
     int adopted;
+    int hdr; // Protect's HDR switch (isp.h), kept: Protect sends it only when it changes
     int watchdog; // hardware watchdog timeout, s (0: off)
 };
 
