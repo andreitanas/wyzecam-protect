@@ -29,12 +29,14 @@ MAKE="make -s -C $SRC O=$OUT HOSTCC=cc CC=$OUT/zcc AR=$PWD/tools/zig-ar SKIP_STR
 # Off: hash code for x86 only; what needs SysV IPC, which the kernel does
 # not have (syslogd logs to a file, S01system); syslogd's remote logging,
 # with which 1.37.0 logs nothing locally (syslogd_init sets the flag in
-# option_mask32 and returns the copy made before); servers nothing here runs
+# option_mask32 and returns the copy made before); the small modprobe, which
+# loads a module before what it needs and fills the kernel log with "Unknown
+# symbol" (the full one reads modules.dep); servers nothing here runs
 OFF="SHA1_HWACCEL SHA256_HWACCEL
 FEATURE_IPC_SYSLOG LOGREAD IPCS IPCRM FEATURE_REMOTE_LOG
 TELNETD FTPD FTPGET FTPPUT TFTPD HTTPD INETD UDHCPD DHCPRELAY DNSD FAKEIDENTD
-NBDCLIENT TC LPD LPR LPQ SENDMAIL POPMAILDIR MAKEMIME REFORMIME"
-# On: static; the flash tools image/flash-modern.sh and rollback write with
+MODPROBE_SMALL NBDCLIENT TC LPD LPR LPQ SENDMAIL POPMAILDIR MAKEMIME REFORMIME"
+# On: static; the flash tools image/flash.sh and rollback write with
 ON="STATIC FLASHCP FLASH_ERASEALL FLASH_LOCK FLASH_UNLOCK"
 $MAKE defconfig >/dev/null
 python3 - "$OUT/.config" "$ON" $OFF <<'PY'

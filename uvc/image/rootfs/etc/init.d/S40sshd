@@ -1,11 +1,12 @@
 #!/bin/sh
-# dropbear with a host key kept in the config flash.
+# dropbear with a host key kept in the config flash, and no other: with -R
+# it would make keys of the other kinds in RAM, new ones at every boot.
 KEY=/config/overlay/etc/dropbear/dropbear_ecdsa_host_key
 case "$1" in
 start)
-	mkdir -p /config/overlay/etc/dropbear /etc/dropbear
+	mkdir -p /config/overlay/etc/dropbear
 	[ -f $KEY ] || dropbearkey -t ecdsa -f $KEY
-	dropbear -r $KEY -R
+	dropbear -r $KEY
 	;;
 stop)
 	killall dropbear 2>/dev/null
