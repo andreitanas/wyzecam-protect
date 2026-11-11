@@ -46,8 +46,11 @@ struct stream {
 
 // Sensor exposure (lines) and analog gain (codes), stepped by ae_step;
 // luma: the last mean luma measured
+// expo_max: the longest exposure at the sensor's own frame length;
+// vblank: that frame length's vertical blanking, which grows with a longer
+// exposure (the shutter setting's long mode)
 struct ae {
-    int fd, expo, expo_min, expo_max, gain, gain_min, gain_max;
+    int fd, expo, expo_min, expo_max, gain, gain_min, gain_max, vblank;
     unsigned luma;
 };
 
@@ -56,7 +59,7 @@ static volatile int running;
 static struct stream hi_st, lo_st;
 static int sensor = -1;  // the sensor's subdevice: exposure, gain, flips
 static struct ae ae;
-static struct isp_params params = {50, 50, 50, 50, 50, 0, 0, 0};
+static struct isp_params params = {50, 50, 50, 50, 50, 0, 0, 0, 0};
 static int night;
 
 // Requests from other threads, served by the stream threads between frames
@@ -172,6 +175,11 @@ static unsigned scene_luma(unsigned luma) {
     return y < 0 ? 0 : y > 255 ? 255 : y;
 }
 
+// The longest exposure of a shutter setting (capture.h), in lines
+static int expo_limit(int shutter) {
+    return shutter == 1 ? ae.expo_max / 4 : shutter == 2 ? ae.expo_max * 4 : ae.expo_max;
+}
+
 // Proportional step on exposure first, analog gain once the exposure is at
 // its maximum, back down the same way (as capture/v4l2grab.c). A gain code
 // is ~0.07 EV (jxf2x_again_log2); half the error a step, against overshoot.
@@ -188,20 +196,63 @@ static void ae_step(unsigned luma) {
     else
         luma = 1;
     ae.luma = luma;
+    static int64_t logged;
+    if (mono_ms() - logged >= 5000) {
+        logged = mono_ms();
+        log_debug("capture: exposure %d of %d lines, gain code %d of %d, mean luma %u", ae.expo,
+                  ae.expo_max, ae.gain, ae.gain_max, luma);
+    }
     double ratio = (double)AE_TARGET / luma;
-    if (ratio > 0.9 && ratio < 1.1)
+    // The shutter setting: the longest exposure before the gain goes up,
+    // and the longest at all (frames get longer for it once the gain is at
+    // its maximum)
+    int frame = expo_limit(0), most = expo_limit(params.shutter);
+    int first = most < frame ? most : frame;
+    if (ae.expo < first && ae.gain > ae.gain_min && ratio > 0.7) {
+        // Gain where exposure would do (the shutter setting grew longer, or
+        // the gain went up while it was short): trade a part at a time, up
+        // to a stop, 16 gain codes
+        int e2 = ae.expo * 2 > first ? first : ae.expo * 2;
+        int codes = (int)(log2((double)e2 / ae.expo) * 16);
+        if (codes > ae.gain - ae.gain_min) {
+            codes = ae.gain - ae.gain_min;
+            e2 = ae.expo * pow(2, codes / 16.0);
+        }
+        if (codes > 0) {
+            ae.expo = e2;
+            ae.gain -= codes;
+            ctrl_set(ae.fd, V4L2_CID_EXPOSURE, ae.expo);
+            ctrl_set(ae.fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
+            apply_drc();
+            return;
+        }
+    }
+    if (ae.expo <= most && ratio > 0.9 && ratio < 1.1)
         return;
     int codes = (int)(fabs(log2(ratio)) / 0.07 / 2);
     codes = codes < 1 ? 1 : codes > 10 ? 10 : codes;
-    if (ratio > 1 && ae.expo >= ae.expo_max && ae.gain < ae.gain_max)
+    int e = ae.expo * (ratio > 2 ? 2 : ratio < 0.5 ? 0.5 : ratio);
+    int was = ae.expo;
+    if (ae.expo > most)
+        ae.expo = most; // the setting changed
+    else if (ratio > 1 && ae.expo >= first && ae.gain < ae.gain_max)
         ae.gain = ae.gain + codes > ae.gain_max ? ae.gain_max : ae.gain + codes;
+    else if (ratio > 1 && ae.expo >= first)
+        ae.expo = e > most ? most : e;
+    else if (ratio < 1 && ae.expo > first)
+        ae.expo = e < first ? first : e;
     else if (ratio < 1 && ae.gain > ae.gain_min)
         ae.gain = ae.gain - codes < ae.gain_min ? ae.gain_min : ae.gain - codes;
-    else {
-        int e = ae.expo * (ratio > 2 ? 2 : ratio < 0.5 ? 0.5 : ratio);
-        ae.expo = e < ae.expo_min ? ae.expo_min : e > ae.expo_max ? ae.expo_max : e;
-    }
+    else
+        ae.expo = e < ae.expo_min ? ae.expo_min : e > first ? first : e;
+    // A frame as long as its exposure needs: the blanking before a longer
+    // exposure, after a shorter one (the driver limits one by the other)
+    int vblank = ae.vblank + (ae.expo > ae.expo_max ? ae.expo - ae.expo_max : 0);
+    if (ae.expo > was)
+        ctrl_set(ae.fd, V4L2_CID_VBLANK, vblank);
     ctrl_set(ae.fd, V4L2_CID_EXPOSURE, ae.expo);
+    if (ae.expo < was)
+        ctrl_set(ae.fd, V4L2_CID_VBLANK, vblank);
     ctrl_set(ae.fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
     apply_drc();
 }
@@ -214,6 +265,15 @@ static double gain_ev(int code) {
 static void ae_init(int fd) {
     ae.fd = -1;
     ae.luma = 0;
+    // The sensor's own frame length first: a uvcd before this one may have
+    // left frames long (the long shutter setting), and the exposure's range
+    // follows the blanking
+    struct v4l2_queryctrl q = {.id = V4L2_CID_VBLANK};
+    ae.vblank = 0;
+    if (fd >= 0 && xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0) {
+        ae.vblank = q.default_value;
+        ctrl_set(fd, V4L2_CID_VBLANK, ae.vblank);
+    }
     if (fd < 0 || ctrl_get(fd, V4L2_CID_EXPOSURE, &ae.expo) < 0 ||
         ctrl_get(fd, V4L2_CID_ANALOGUE_GAIN, &ae.gain) < 0 ||
         ctrl_range(fd, V4L2_CID_EXPOSURE, &ae.expo_min, &ae.expo_max) < 0 ||
@@ -221,6 +281,8 @@ static void ae_init(int fd) {
         log_warn("capture: no exposure controls, auto exposure off");
         return;
     }
+    // (Without the blanking control the long shutter setting only fails to
+    // lengthen the frames)
     ae.fd = fd;
 }
 
@@ -665,10 +727,10 @@ int capture_v4l2_exposure(void) {
     if (!running || ae.fd < 0 || !ae.luma)
         return -1;
     double ev = log2(ae.expo) + gain_ev(ae.gain) + log2((double)AE_TARGET / ae.luma);
-    static int calls;
-    if (calls++ % 10 == 0)
-        log_debug("capture: exposure %d of %d lines, gain code %d of %d, mean luma %u", ae.expo,
-                  ae.expo_max, ae.gain, ae.gain_max, ae.luma);
+    // On the scale of the auto shutter setting: with a shorter longest
+    // exposure the camera runs out of light sooner and night comes sooner,
+    // with a longer one later
+    ev -= log2((double)expo_limit(params.shutter) / expo_limit(0));
     return ev < 0 ? 0 : (int)(ev * 65536);
 }
 
@@ -726,9 +788,11 @@ void capture_v4l2_isp(const struct isp_params *p) {
         }
     }
     pthread_mutex_unlock(&life_lock);
-    log_info("capture: image brightness %d contrast %d saturation %d sharpness %d denoise %d wdr %d%s%s",
+    log_info("capture: image brightness %d contrast %d saturation %d sharpness %d denoise %d hdr %d "
+             "shutter %s%s%s",
              p->brightness, p->contrast, p->saturation, p->sharpness, p->denoise, p->wdr,
-             p->flip ? " flip" : "", p->mirror ? " mirror" : "");
+             p->shutter == 1 ? "short" : p->shutter == 2 ? "long" : "auto", p->flip ? " flip" : "",
+             p->mirror ? " mirror" : "");
 }
 
 void capture_v4l2_night(int on) {

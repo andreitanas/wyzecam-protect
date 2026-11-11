@@ -41,6 +41,7 @@ struct config {
     int talkback; // the speaker plays what Protect's users say (talkback.h)
     int allow_reboot;
     int adopted;
+    int shutter; // Protect's shutter exposure setting (isp.h), kept as hdr is
     int hdr; // Protect's HDR switch (isp.h), kept: Protect sends it only when it changes
     int watchdog; // hardware watchdog timeout, s (0: off)
 };

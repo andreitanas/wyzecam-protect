@@ -196,6 +196,15 @@ Medium, High. Protect's names for the three are off, auto and on
 - Protect sends `hdrMode` only when the user changes it, not at a
   connection, so the camera has to remember it (uvcd's state file).
 
+The web UI's Shutter Exposure (Auto, Frame Clarity, Best Low Light) is the
+video mode: `{"video": {"videoMode": "default" | "sport" | "slowShutter"}}`
+in ChangeVideoSettings, offered for the modes in the hello's
+`features.videoMode`. Protect then asks for the video settings and takes
+the reply's `video.videoMode` as the camera's; uvcd answered `default` and
+the choice fell back to Auto. Like `hdrMode` it is sent only when changed.
+Its Frequency Setting is the ISP settings' `aeMode` (`auto`, `flick50`,
+`flick60`; the model also allows `manual` and `shutter`).
+
 ## Decisions
 
 - **Decision (2026-11-09): tag timestamps count from each connection's first

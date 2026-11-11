@@ -109,6 +109,7 @@ static void set_key(struct config *c, const char *k, const char *v) {
     else if (!strcmp(k, "ALLOW_REBOOT")) c->allow_reboot = atoi(v);
     else if (!strcmp(k, "ADOPTED")) c->adopted = atoi(v);
     else if (!strcmp(k, "HDR")) c->hdr = atoi(v);
+    else if (!strcmp(k, "SHUTTER")) c->shutter = atoi(v);
     else if (!strcmp(k, "LOG_LEVEL")) log_level = atoi(v);
     else log_warn("unknown config key %s", k);
 }
@@ -232,8 +233,9 @@ int config_save_state(const struct config *c) {
     }
     fprintf(fp,
             "ADOPTED=%d\nNVR_HOST=%s\nNVR_PORT=%d\nADOPTION_TOKEN=%s\nPASSWORD_HASH=%s\n"
-            "UPDATED_FW_VERSION=%s\nHDR=%d\n",
-            c->adopted, c->nvr, c->nvr_port, c->token, c->password_hash, c->fw_updated, c->hdr);
+            "UPDATED_FW_VERSION=%s\nHDR=%d\nSHUTTER=%d\n",
+            c->adopted, c->nvr, c->nvr_port, c->token, c->password_hash, c->fw_updated, c->hdr,
+            c->shutter);
     fflush(fp);
     fsync(fileno(fp));
     fclose(fp);

@@ -168,8 +168,9 @@ new kernel and a serial console attached:
 - Next: shading (needs a flat field), and in talkback: the iOS app
   (Protect relays one 11-byte datagram a talk and no speech; to be compared
   with a UniFi camera), a click when a talk starts, and 0.2 to 0.4 s
-  skipped at the start of the test sender's tones. The default picture
-  looked flat to the user, who raised the contrast: to be looked at.
+  skipped at the start of the test sender's tones. The picture: flat and
+  weak in colour in lamp light (the user set brightness 45, contrast 60),
+  hot pixels in the dark ([Night mode](#night-mode)).
 - Needs someone at the camera or in Protect: the 8 GB card, the way back
   to OpenMiko with `demo.bin`, and the white target for shading.
 
@@ -778,8 +779,37 @@ before Protect's brightness and contrast.** uvcd reads the two controls back
 and undoes them on the measured mean (`scene_luma`). The sliders now change
 the picture and not the exposure.
 
-With `LOG_LEVEL=3` uvcd logs the figure, the exposure, the gain and the mean
-luma every 10 s.
+With `LOG_LEVEL=3` uvcd logs the figure every 10 s and the exposure, the
+gain and the mean luma every 5 s.
+
+**Decision (2026-11-10): Protect's Shutter Exposure setting sets the longest
+exposure.** It is Protect's video mode (`video.videoMode` in
+ChangeVideoSettings, [`protect-streaming.md`](protect-streaming.md)): Auto
+`default`, up to a frame's time (1346 lines, 40 ms) before the gain goes
+up; Frame Clarity `sport`, a quarter of that; Best Low Light `slowShutter`,
+as Auto and then, with the gain at its most, up to four frames' time, the
+sensor's frames growing with the exposure (its vertical blanking) and the
+frame rate falling to 6 a second. The picture stayed in step through the
+change (`isptool input`). The exposure figure is put on Auto's scale (less
+two stops in the long mode, plus two in the short), so night comes when
+the mode in use runs out of light. Seen on the second camera in a room
+with one lamp: Auto at its limit with half the target luma, Best Low Light
+at the target in colour, Frame Clarity dark and then night.
+
+- Auto exposure trades gain back for exposure when a longer exposure is
+  allowed again, and uvcd sets the sensor's own frame length when it
+  starts: one started on long frames took them for the sensor's and
+  exposed for over half a second.
+- Protect's Frequency Setting (`aeMode` `flick50`, `flick60`) is not
+  followed.
+- Hot pixels show at long exposures and full gain: the ISP's defect pixel
+  block is bypassed.
+- Tried and ruled out for the flat, weakly coloured picture in lamp light:
+  the black level. With the lens covered, at full gain and four frames'
+  exposure, the picture is black with the sensor offset anywhere from 40
+  to 200. Suspected instead: the placeholder colour matrix (one saturation
+  of 1.6 for every light) and the plain sRGB curve; to be compared with a
+  UniFi camera on one scene in daylight.
 
 ### Snapshot buffers
 

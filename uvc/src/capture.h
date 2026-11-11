@@ -23,11 +23,14 @@ int capture_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma);
 
 // Image settings from Protect, 0-100 with 50 neutral, applied to the ISP.
 // flip/mirror add to the config's FLIP_V/FLIP_H (mounting); wdr is Protect's
-// WDR level, 0 (off) to 3.
+// HDR setting, 0 (off), 1 or 2; shutter is its shutter exposure setting: 0
+// auto (up to a frame's time), 1 short (a quarter of it, for less motion
+// blur), 2 long (up to four frames' time, the frame rate falling with it).
 struct isp_params {
     int brightness, contrast, saturation, sharpness, denoise;
     int flip, mirror;
     int wdr;
+    int shutter;
 };
 void capture_isp(const struct isp_params *p);
 

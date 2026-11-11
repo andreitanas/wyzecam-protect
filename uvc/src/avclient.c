@@ -105,9 +105,12 @@ static double uptime_s(void) { return (mono_ms() - start_ms) / 1000.0; }
 
 // --- identity -----------------------------------------------------------
 
+// Protect's video modes, its shutter exposure setting: Auto, Frame Clarity,
+// Best Low Light (isp.h)
+static const char *const video_modes[] = {"default", "sport", "slowShutter"};
+
 static cJSON *feature_flags(void) {
     static const char *const smart[] = {"person", "vehicle", "animal"};
-    static const char *const def[] = {"default"};
     static const char *const enhanced[] = {"enhanced"};
     static const char *const h264[] = {"h264"};
     static const char *const aac[] = {"aac", "opus"}; // opus with AUDIO=2 (flv.h)
@@ -115,7 +118,7 @@ static cJSON *feature_flags(void) {
     cJSON *f = cJSON_CreateObject();
     BOOL(f, "mic", 1); // Protect stores it as reader.supportMic, a boolean in ds
     cJSON_AddItemToObject(f, "aec", cJSON_CreateArray());
-    cJSON_AddItemToObject(f, "videoMode", str_array(def, 1));
+    cJSON_AddItemToObject(f, "videoMode", str_array(video_modes, 3));
     cJSON_AddItemToObject(f, "motionDetect", str_array(enhanced, 1));
     // Advertised from day one: Protect caches capabilities at adoption.
     cJSON_AddItemToObject(f, "smartDetect", str_array(smart, 3));
@@ -373,7 +376,7 @@ static cJSON *video_settings(void) {
     BOOL(v, "enableHrd", 0);
     NUM(v, "hdrMode", isp_hdr());
     BOOL(v, "lowDelay", 0);
-    STR(v, "videoMode", "default");
+    STR(v, "videoMode", video_modes[isp_shutter()]);
     STR(v, "videoCodec", "h264");
 
     cJSON *mj = OBJ(v, "mjpg");
@@ -429,6 +432,15 @@ static void change_video_settings(cJSON *payload) {
         log_info("audio: microphone volume %d", mic_volume);
     }
     cJSON *video = cJSON_GetObjectItem(payload, "video");
+    const char *mode = cJSON_GetStringValue(cJSON_GetObjectItem(video, "videoMode"));
+    for (int i = 0; mode && i < 3; i++) {
+        if (strcmp(mode, video_modes[i]) || i == isp_shutter())
+            continue;
+        log_info("Protect: shutter exposure %s", mode);
+        isp_set_shutter(i);
+        cfg->shutter = i;
+        config_save_state(cfg);
+    }
     cJSON *hdr = cJSON_GetObjectItem(video, "hdrMode");
     if (cJSON_IsNumber(hdr) || cJSON_IsBool(hdr)) {
         int on = cJSON_IsNumber(hdr) ? hdr->valueint != 0 : cJSON_IsTrue(hdr);

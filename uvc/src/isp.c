@@ -46,11 +46,12 @@ static cJSON *defaults(void) {
     return p;
 }
 
-static int hdr = 1; // guarded by lock
+static int hdr = 1, shutter; // guarded by lock
 
-void isp_init(int hdr_on) {
+void isp_init(int hdr_on, int shutter_mode) {
     pthread_mutex_lock(&lock);
     hdr = !!hdr_on;
+    shutter = shutter_mode;
     state = defaults();
     pthread_mutex_unlock(&lock);
 }
@@ -83,6 +84,22 @@ void isp_set_hdr(int on) {
     }
 }
 
+int isp_shutter(void) {
+    pthread_mutex_lock(&lock);
+    int mode = shutter;
+    pthread_mutex_unlock(&lock);
+    return mode;
+}
+
+void isp_set_shutter(int mode) {
+    pthread_mutex_lock(&lock);
+    int changed = shutter != mode;
+    shutter = mode;
+    pthread_mutex_unlock(&lock);
+    if (changed)
+        cJSON_Delete(isp_change(NULL, 0));
+}
+
 cJSON *isp_change(const cJSON *payload, int reset) {
     pthread_mutex_lock(&lock);
     if (reset) {
@@ -108,6 +125,7 @@ cJSON *isp_change(const cJSON *payload, int reset) {
         // setting for: its HDR setting, Off, Medium (video hdrMode on) or
         // High (and this hdrMode "superHdr")
         .wdr = !hdr ? 0 : !strcmp(str("hdrMode"), "superHdr") ? 2 : 1,
+        .shutter = shutter,
     };
     // Protect's night mode setting, camera side: "manual" is always day
     // (irLedLevel 0) or always night, "auto" switches; irLedLevel 0 keeps the
