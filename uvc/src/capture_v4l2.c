@@ -30,6 +30,10 @@
 #define ENC_BUFS 2  // encoded frames in flight per encoder
 #define JPEG_QUALITY 85
 #define AE_TARGET 115  // mean luma auto exposure aims for (full range)
+// A change of exposure shows in the frames measured 3 to 5 frames on (every
+// other frame of the low stream is measured): stepping again before that
+// stepped two and three times for one, and back again
+#define AE_HOLD 3
 
 struct stream {
     const char *isp_name;
@@ -48,11 +52,27 @@ struct stream {
 // luma: the last mean luma measured
 // expo_max: the longest exposure at the sensor's own frame length;
 // vblank: that frame length's vertical blanking, which grows with a longer
-// exposure (the shutter setting's long mode)
+// exposure (the shutter setting's long mode);
+// dgain: the ISP's digital gain, in the analog gain's codes (16 an octave),
+// for when the sensor is at its most; dgain_max 0 without the control;
+// comp: sixteenths of a stop the target luma is lowered by for the sake
+// of the highlights (highlight_step);
 struct ae {
     int fd, expo, expo_min, expo_max, gain, gain_min, gain_max, vblank;
+    int dgain, dgain_max, comp;
+    int steady;  // steps in a row with the luma at the target
+    int hold;    // steps until the last change shows in the frames measured
+    int moving;  // on the way to the target
     unsigned luma;
+    double scene;  // the exposure the scene needs, in stops (scene_step)
 };
+
+// The mean luma auto exposure aims for now
+static double ae_target(void);
+// The exposure up or down by this factor
+static void ae_move(double ratio);
+static void scene_step(void);
+static uint8_t scene_levels[4];  // the exposure histogram's thresholds in the ISP (scene_level)
 
 static const struct config *cfg;
 static volatile int running;
@@ -61,6 +81,7 @@ static int sensor = -1;  // the sensor's subdevice: exposure, gain, flips
 static struct ae ae;
 static struct isp_params params = {50, 50, 50, 50, 50, 0, 0, 0, 0};
 static int night;
+static int leds;  // the IR LEDs are on
 
 // Requests from other threads, served by the stream threads between frames
 static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -131,15 +152,23 @@ static int ctrl_range(int fd, unsigned id, int *min, int *max) {
     return 0;
 }
 
-// A control by name (the ISP's noise reductions have no standard id)
+// A control by name (the ISP's noise reductions have no standard id),
+// arrays among them
 static unsigned ctrl_by_name(int fd, const char *name) {
-    struct v4l2_queryctrl q = {.id = V4L2_CTRL_FLAG_NEXT_CTRL};
-    while (xioctl(fd, VIDIOC_QUERYCTRL, &q) == 0) {
-        if (!strcmp((char *)q.name, name))
+    struct v4l2_query_ext_ctrl q = {.id = V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND};
+    while (xioctl(fd, VIDIOC_QUERY_EXT_CTRL, &q) == 0) {
+        if (!strcmp(q.name, name))
             return q.id;
-        q.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+        q.id |= V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND;
     }
     return 0;
+}
+
+// An array control, read or written whole
+static int ctrl_array(int fd, unsigned id, void *v, size_t size, int set) {
+    struct v4l2_ext_control c = {.id = id, .size = size, .ptr = v};
+    struct v4l2_ext_controls cs = {.which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &c};
+    return xioctl(fd, set ? VIDIOC_S_EXT_CTRLS : VIDIOC_G_EXT_CTRLS, &cs);
 }
 
 #define TRY(call)                                                  \
@@ -152,16 +181,38 @@ static unsigned ctrl_by_name(int fd, const char *name) {
 
 // Auto exposure
 
-// Mean of every 8th luma sample of every 8th line
-static unsigned mean_luma(const uint8_t *y, int w, int h, size_t stride) {
-    unsigned long sum = 0, n = 0;
-    for (int r = 0; r < h; r += 8)
-        for (int c = 0; c < w; c += 8, n++)
+// Mean of every 4th luma sample of every 4th line, the values that 1% and
+// 5% of them are below, and how many in a thousand are at `high` or above
+// and at `room` or above
+static unsigned mean_luma(const uint8_t *y, int w, int h, size_t stride, int *p1, int *p5,
+                          int high, int *over, int room, int *near) {
+    unsigned long sum = 0, n = 0, hist[256] = {0};
+    for (int r = 0; r < h; r += 4)
+        for (int c = 0; c < w; c += 4, n++) {
             sum += y[r * stride + c];
+            hist[y[r * stride + c]]++;
+        }
+    unsigned long below = 0;
+    *p1 = *p5 = -1;
+    for (int v = 0; v < 256 && *p5 < 0; v++) {
+        below += hist[v];
+        if (*p1 < 0 && below * 100 > n)
+            *p1 = v;
+        if (below * 20 > n)
+            *p5 = v;
+    }
+    unsigned long above = 0;
+    for (int v = 255; v >= 0 && v >= room; v--) {
+        above += hist[v];
+        if (v == high)
+            *over = n ? above * 1000 / n : 0;
+    }
+    *near = n ? above * 1000 / n : 0;
     return n ? sum / n : 0;
 }
 
 static void apply_drc(void);
+static void apply_tone(void);
 
 // Protect's brightness and contrast settings are an offset and a gain on
 // the luma the ISP puts out (t20-isp: y x contrast / 128 + 128 - contrast +
@@ -175,23 +226,169 @@ static unsigned scene_luma(unsigned luma) {
     return y < 0 ? 0 : y > 255 ? 255 : y;
 }
 
+// The other way: where a scene luma comes out
+static int output_luma(int y) {
+    int c = adj_contrast > 0 ? adj_contrast : 128;
+    return y * c / 128 + 128 - c + adj_brightness;
+}
+
+// Highlights. Auto exposure aims at the mean, and in a dim room with a
+// window the mean is the room's: the sky and whatever is lit by it came out
+// white, 15% of the picture all day next to a G4 Instant's 5 to 12%
+// (2026-11-12). With HDR High, and more than HIGH_MOST of the picture
+// clipped (the halo around a clipped area does not count), the target comes
+// down, a sixteenth of a stop at a time, by at most a stop and a half. For
+// the shadows the tone curve gives up its added contrast as the target
+// comes down (apply_tone) and Iridix rises a little (apply_drc).
+//
+// Only with High: it keeps the sky and the clouds, and the picture is
+// darker and flatter for it. Side by side the owner took the brighter,
+// crisper one with the sky white (2026-11-25), which Off and Medium give.
+// And only by day: a white thing near the IR LEDs is stops over (below).
+//
+// It goes back up with less than HIGH_LEAST of the picture at HIGH_ROOM or
+// over: with room for the step. By the clipped share alone there is none:
+// a sky right at the limit is over it at one step and gone at the next, and
+// the target went down and up between the two (2026-11-25).
+//
+// Each step is judged on frames that show the one before, with the luma at
+// its target (ae_step). Free of that, steps of a sixteenth of a stop four
+// times a second ran ahead of auto exposure, which let them add up to a
+// tenth before it moved, and then moved again before its last move showed:
+// the exposure went up and down by a third every two seconds (2026-11-25).
+//
+// Not where it does not help: a white thing near the IR LEDs is stops over,
+// and a stop less only darkened the room behind it (9.9% clipped before,
+// 9.5% after). Half a stop that has taken less than a sixth off the clipped
+// part is given back, until the scene changes.
+#define HIGH_LUMA 250
+#define HIGH_ROOM 225
+#define HIGH_MOST 50  // per mille
+#define HIGH_LEAST 20
+#define HIGH_TRIAL 8     // sixteenths of a stop
+#define HIGH_WAIT 10000  // ms after a step down before one up
+
+// ae.comp for the shares of the picture (per mille) at HIGH_LUMA or over
+// and at HIGH_ROOM or over
+static void highlight_step(int over, int near) {
+    static int from, futile;
+    static int64_t down;
+    int most = params.wdr >= 2 && !night ? 24 : 0;
+    if (futile) {
+        if (ae.comp > 0)
+            ae.comp--;
+        else if (over < HIGH_LEAST || abs(over - futile) * 3 > futile)
+            futile = 0;
+    } else if (over > HIGH_MOST && ae.comp <= most) {
+        // With the luma at its target, and for a second before the first
+        // step and the verdict: a stream that starts, or the IR LEDs coming
+        // on, clips half the picture
+        if (!ae.steady || ((!ae.comp || ae.comp == HIGH_TRIAL) && ae.steady < 12))
+            return;
+        if (!ae.comp)
+            from = over;
+        if (ae.comp == HIGH_TRIAL && over * 6 > from * 5) {
+            futile = from;
+        } else if (ae.comp < most) {
+            ae.comp++;
+            down = mono_ms();
+        }
+    } else if (ae.comp > most) {
+        ae.comp--;
+    } else if (near < HIGH_LEAST && ae.comp > 0 && mono_ms() - down >= HIGH_WAIT) {
+        ae.comp--;
+    }
+}
+
+static double ae_target(void) {
+    return AE_TARGET * pow(2, -ae.comp / 16.0);
+}
+
+// Black stretch. A veil of stray light lifts the whole picture: a window in
+// a dim room, and most of all the IR LEDs' own light at night, where the
+// darkest part of the scene came out at 78 of 255. The level that 1% of the
+// scene is below, less a margin for noise, is taken to black, white staying
+// where it is: `black` is that level, at most BLACK_MAX, following the
+// scene by a quarter of the difference a second. It goes into the same
+// offset and gain as Protect's brightness and contrast, which apply to the
+// stretched picture.
+#define BLACK_MAX 80
+#define BLACK_MARGIN 6
+static int black;
+
+static void apply_levels(void);
+
+// p1, p5: the levels 1% and 5% of the picture as put out are below
+static void black_step(int p1, int p5) {
+    static int64_t stepped;
+    int64_t now = mono_ms();
+    if (now - stepped < 1000)
+        return;
+    stepped = now;
+    int want = black;
+    if (p1 > 0)
+        want = (int)scene_luma(p1) - BLACK_MARGIN;
+    else if (p5 == 0) // crushed: the scene's black is somewhere below
+        want = black - 4;
+    want = want < 0 ? 0 : want > BLACK_MAX ? BLACK_MAX : want;
+    if (want == black)
+        return;
+    int step = (want - black) / 4;
+    black += step ? step : want > black ? 1 : -1;
+    apply_levels();
+}
+
 // The longest exposure of a shutter setting (capture.h), in lines
 static int expo_limit(int shutter) {
     return shutter == 1 ? ae.expo_max / 4 : shutter == 2 ? ae.expo_max * 4 : ae.expo_max;
 }
 
+// The state of the exposure in the log, for reading a recording against
+// later (tools/campair.py): every five minutes, and within a minute of a
+// change of a stop
+static void ae_log(unsigned luma) {
+    static int64_t logged;
+    static int last = -1000, lines;
+    int64_t now = mono_ms();
+    int total = (int)(log2(ae.expo) * 16) + ae.gain + ae.dgain;
+    if (logged && now - logged < 60000)
+        return;
+    // (The first line is of a stream that has just started: the second a minute on)
+    if (lines != 1 && now - logged < 300000 && abs(total - last) < 16)
+        return;
+    lines++;
+    logged = now;
+    last = total;
+    int red = 0, blue = 0;
+    ctrl_get(hi_st.isp, V4L2_CID_RED_BALANCE, &red);
+    ctrl_get(hi_st.isp, V4L2_CID_BLUE_BALANCE, &blue);
+    int iridix = 0;
+    ctrl_get(hi_st.isp, ctrl_by_name(hi_st.isp, "Dynamic Range Compression"), &iridix);
+    log_info("capture: exposure %d lines, gain code %d, digital %d, mean luma %u, target -%d/16 stop, "
+             "black %d, figure %d, scene %d (levels %d %d %d %d), Iridix %d, white balance %d %d",
+             ae.expo, ae.gain, ae.dgain, luma, ae.comp, black, capture_v4l2_exposure(),
+             ae.scene < 0 ? -1 : (int)(ae.scene * 65536), scene_levels[0], scene_levels[1], scene_levels[2],
+             scene_levels[3], iridix, red, blue);
+}
+
 // Proportional step on exposure first, analog gain once the exposure is at
-// its maximum, back down the same way (as capture/v4l2grab.c). A gain code
-// is ~0.07 EV (jxf2x_again_log2); half the error a step, against overshoot.
-static void ae_step(unsigned luma) {
+// its maximum, the ISP's digital gain once that is too, back down the same
+// way (as capture/v4l2grab.c). A gain code is ~0.07 EV (jxf2x_again_log2);
+// half the error a step, against overshoot.
+//
+// The luma is left alone within a tenth of the target. Out of that, or
+// with the target moved for the highlights, the exposure goes to within 3%
+// of it, and the last quarter of a stop in steps of a sixteenth or two: all
+// of it at once was a jump of a tenth in the picture each time (2026-11-25).
+static void ae_step(unsigned luma, int over, int near) {
     if (ae.fd < 0)
         return;
     // All black: a frame or two when the stream starts, or no light at all,
     // which must count as dark (day/night switching reads ae.luma)
-    static int black;
+    static int dark_frames;
     if (luma)
-        black = 0;
-    else if (++black < 5)
+        dark_frames = 0;
+    else if (++dark_frames < 5)
         return;
     else
         luma = 1;
@@ -199,10 +396,21 @@ static void ae_step(unsigned luma) {
     static int64_t logged;
     if (mono_ms() - logged >= 5000) {
         logged = mono_ms();
-        log_debug("capture: exposure %d of %d lines, gain code %d of %d, mean luma %u", ae.expo,
-                  ae.expo_max, ae.gain, ae.gain_max, luma);
+        log_debug("capture: exposure %d of %d lines, gain code %d of %d, digital %d, mean luma %u, "
+                  "target -%d/16 stop, black %d",
+                  ae.expo, ae.expo_max, ae.gain, ae.gain_max, ae.dgain, luma, ae.comp, black);
     }
-    double ratio = (double)AE_TARGET / luma;
+    ae_log(luma);
+    // These frames were exposed before the last change
+    if (ae.hold > 0) {
+        ae.hold--;
+        return;
+    }
+    // (The scene's light can change with the mean where it was)
+    scene_step();
+    apply_drc();
+    apply_tone();
+    double ratio = ae_target() / luma;
     // The shutter setting: the longest exposure before the gain goes up,
     // and the longest at all (frames get longer for it once the gain is at
     // its maximum)
@@ -223,22 +431,51 @@ static void ae_step(unsigned luma) {
             ae.gain -= codes;
             ctrl_set(ae.fd, V4L2_CID_EXPOSURE, ae.expo);
             ctrl_set(ae.fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
+            ae.hold = AE_HOLD;
             apply_drc();
+            apply_tone();
             return;
         }
     }
-    if (ae.expo <= most && ratio > 0.9 && ratio < 1.1)
+    double band = ae.moving ? 0.03 : 0.1;
+    ae.steady = ae.expo <= most && fabs(ratio - 1) < band ? ae.steady + 1 : 0;
+    int comp = ae.comp;
+    highlight_step(over, near);
+    if (ae.comp != comp) {
+        ratio = ae_target() / luma;
+        band = 0.03;
+    }
+    ae.moving = ae.expo > most || fabs(ratio - 1) >= band;
+    if (!ae.moving)
         return;
+    if (ratio > 0.8 && ratio < 1.25) {
+        int steps = (int)(fabs(log2(ratio)) * 16 / 2 + 0.5);
+        ratio = pow(2, (ratio > 1 ? 1 : -1) * (steps > 1 ? steps : 1) / 16.0);
+    }
+    ae_move(ratio);
+}
+
+static void ae_move(double ratio) {
+    int frame = expo_limit(0), most = expo_limit(params.shutter);
+    int first = most < frame ? most : frame;
     int codes = (int)(fabs(log2(ratio)) / 0.07 / 2);
     codes = codes < 1 ? 1 : codes > 10 ? 10 : codes;
     int e = ae.expo * (ratio > 2 ? 2 : ratio < 0.5 ? 0.5 : ratio);
+    // (A line at least: a few lines of exposure do not take a sixteenth of a stop)
+    e = ratio > 1 && e == ae.expo ? e + 1 : e;
     int was = ae.expo;
+    int dgain = ae.dgain;
     if (ae.expo > most)
         ae.expo = most; // the setting changed
     else if (ratio > 1 && ae.expo >= first && ae.gain < ae.gain_max)
         ae.gain = ae.gain + codes > ae.gain_max ? ae.gain_max : ae.gain + codes;
-    else if (ratio > 1 && ae.expo >= first)
+    else if (ratio > 1 && ae.expo >= first && ae.expo < most)
         ae.expo = e > most ? most : e;
+    else if (ratio > 1 && ae.expo >= first)
+        // The sensor is at its most: the ISP's gain, which adds no light
+        ae.dgain = ae.dgain + codes > ae.dgain_max ? ae.dgain_max : ae.dgain + codes;
+    else if (ratio < 1 && ae.dgain > 0)
+        ae.dgain = ae.dgain - codes < 0 ? 0 : ae.dgain - codes;
     else if (ratio < 1 && ae.expo > first)
         ae.expo = e < first ? first : e;
     else if (ratio < 1 && ae.gain > ae.gain_min)
@@ -254,7 +491,11 @@ static void ae_step(unsigned luma) {
     if (ae.expo < was)
         ctrl_set(ae.fd, V4L2_CID_VBLANK, vblank);
     ctrl_set(ae.fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
+    if (ae.dgain != dgain)
+        ctrl_set(hi_st.isp, V4L2_CID_DIGITAL_GAIN, (int)(256 * pow(2, ae.dgain / 16.0) + 0.5));
+    ae.hold = AE_HOLD;
     apply_drc();
+    apply_tone();
 }
 
 // A gain code's EV: jxf2x's codes step 1/16 within each octave
@@ -262,9 +503,165 @@ static double gain_ev(int code) {
     return code / 16 + log2(1 + (code % 16) / 16.0);
 }
 
+// The least analog gain. With the JX-F22's codes under 16 (gains under 2)
+// the black level is not one over the frame: over it at the left, which the
+// white balance's gains make pink, and under it at the right, where the
+// shadows are cut off, and the last rows pink too. From 16 up it is one.
+// Seen where Iridix lifts the shadows: the wall left of a window pink and
+// the one right of it black at code 0, both grey with the same light at
+// half the exposure and code 16, 32 or 48 (2026-11-26,
+// build/av-debug/2026-11-26-hdr-high/black-gain/). It costs a stop of
+// exposure by day.
+#define AE_GAIN_LEAST 16
+
+// The light of the scene, by the ISP's exposure histogram: of what the
+// sensor gives, before Iridix and the tone curve, so it is the scene's and
+// no picture setting's. Its levels (of 255, linear, about SCENE_BLACK of it
+// there without light) go with the exposure and the gain: (1346 lines, gain
+// code 24), (673, 40) and (336, 56) gave one histogram (2026-11-26,
+// build/av-debug/2026-11-26-hdr-high/hist-gain.txt).
+//
+// The measure is the middle of the scene: the levels that 40, 50, 60 and
+// 70% of the frame are below, their geometric mean. The histogram's four
+// thresholds are kept at those levels, each found between its neighbours.
+// With the thresholds fixed at 8, 16, 32 and 64 and the median taken
+// between them, a dim room with a window had more than half the frame under
+// the lowest, and the median found there was the same at any exposure: the
+// figure went with the exposure in use, Iridix with the figure, and auto
+// exposure with Iridix, 3 stops up and down in a morning. Now, with the
+// target luma moved to push the exposure a stop down and 2.8 stops up under
+// one light, the figure moves a tenth of that (scene-bias-test.txt).
+//
+// Not higher shares: the sky begins at 75% in that scene, the white near
+// the IR LEDs at 87% at night, and a level in the gap before them is
+// anywhere. Not lower: with HDR High holding the exposure down for the
+// sky, a quarter of that frame is at 2 and 3, where a level cannot be told
+// from black (a third of a change of exposure in the figure with 25% as
+// the lowest share).
+//
+// As the exposure the scene needs, in stops: log2(lines x gain) with the
+// measure at SCENE_LEVEL, which is where it is with HDR Medium at night, so
+// the figure there is that of capture_v4l2_exposure(). -1 without the
+// histogram (a driver before 2026-11-26).
+#define SCENE_LEVEL 4.96  // log2 of the level over SCENE_BLACK
+#define SCENE_BLACK 2.0
+#define SCENE_SETTLE 240  // ms from new thresholds to a histogram by them (160 measured)
+static const double scene_shares[4] = {0.40, 0.50, 0.60, 0.70};
+static unsigned scene_ctrl, scene_levels_ctrl;
+static int64_t scene_levels_ms;
+
+static int scene_levels_set(const uint8_t *levels) {
+    uint8_t set[4];  // (written back by the call)
+    memcpy(set, levels, sizeof(set));
+    if (ctrl_array(hi_st.isp, scene_levels_ctrl, set, sizeof(set), 1) < 0)
+        return -1;
+    memcpy(scene_levels, levels, sizeof(scene_levels));
+    scene_levels_ms = mono_ms();
+    return 0;
+}
+
+// log2 of the scene's middle level over black, and the thresholds moved to
+// where the histogram puts the four levels; -1 with no histogram to go by
+static double scene_level(void) {
+    uint32_t bin[5];
+    if (!scene_ctrl || mono_ms() - scene_levels_ms < SCENE_SETTLE)
+        return -1;
+    if (ctrl_array(hi_st.isp, scene_ctrl, bin, sizeof(bin), 0) < 0) {
+        log_warn("capture: exposure histogram: %s", strerror(errno));
+        scene_ctrl = 0;
+        return -1;
+    }
+    // Level and share below it, from black to white; between two of them
+    // the share goes with the log of the level over black
+    double level[6] = {SCENE_BLACK, scene_levels[0], scene_levels[1], scene_levels[2], scene_levels[3], 255};
+    double below[6] = {0, 0, 0, 0, 0, 65536};
+    for (int i = 0; i < 4; i++)
+        below[i + 1] = below[i] + bin[i];
+    double sum = 0;
+    uint8_t next[4];
+    for (int k = 0; k < 4; k++) {
+        double want = scene_shares[k] * 65536, v;
+        int i = 1;
+        while (i < 5 && below[i] < want)
+            i++;
+        // (Over the last threshold: on along the line of the two last, to
+        // twice it at most. Between it and white, where the clipped ones
+        // are, the level found was far over, and under at the next turn)
+        int j = i < 5 ? i : 4;
+        double a = log(level[j - 1] - SCENE_BLACK + 0.25), b = log(level[j] - SCENE_BLACK + 0.25);
+        double part = below[j] - below[j - 1] >= 1 ? (want - below[j - 1]) / (below[j] - below[j - 1])
+                      : i < 5 ? 1 : 1e9;
+        double l = a + (b - a) * part;
+        v = SCENE_BLACK - 0.25 + exp(l > b + M_LN2 ? b + M_LN2 : l);
+        v = v < SCENE_BLACK + 0.5 ? SCENE_BLACK + 0.5 : v > 254 ? 254 : v;
+        sum += log2(v - SCENE_BLACK);
+        // (In order and apart, 2 to 254)
+        int t = (int)(v + 0.5), least = k ? next[k - 1] + 1 : 2;
+        t = t < least ? least : t > 251 + k ? 251 + k : t;
+        next[k] = t;
+    }
+    if (memcmp(next, scene_levels, sizeof(next)) && scene_levels_set(next) < 0) {
+        log_warn("capture: exposure histogram thresholds: %s", strerror(errno));
+        scene_ctrl = 0;
+    }
+    return sum / 4;
+}
+
+// Taken with the exposure that made the frame known (ae_step), and
+// followed over SCENE_FOLLOW unless it is a stop off: one reading is a
+// code either way of the last (the thresholds are whole levels, 5 to 15 of
+// them in a dim room), and with the mean of four Iridix went a step up and
+// down every few seconds where its fade begins (2026-11-26)
+#define SCENE_FOLLOW 3000  // ms
+static void scene_step(void) {
+    static int64_t stepped;
+    double m = scene_level();
+    if (m < 0)
+        return;
+    double ev = log2(ae.expo) + gain_ev(ae.gain) + ae.dgain / 16.0 - (m - SCENE_LEVEL);
+    int64_t now = mono_ms();
+    double part = now - stepped >= SCENE_FOLLOW ? 1 : (double)(now - stepped) / SCENE_FOLLOW;
+    stepped = now;
+    ae.scene = ae.scene < 0 || fabs(ev - ae.scene) > 1 ? ev : ae.scene + (ev - ae.scene) * part;
+}
+
+// What Iridix and the tone curve go by: the gain code the scene needs at
+// the longest exposure of a frame, 16 a stop. By the histogram, so that
+// what they do to the picture does not come back to them: by the gain in
+// use, more Iridix was a lighter picture, a lower gain and more Iridix yet
+// (2026-11-26). It moves when the scene has, by a code and a half. Without
+// the histogram, or with `gain` set, the gain in use.
+static int light_code(int gain) {
+    static int code;
+    if (ae.fd < 0)
+        return 0;
+    if (gain || ae.scene < 0)
+        return ae.gain + ae.dgain;
+    int frame = expo_limit(0), most = expo_limit(params.shutter);
+    double c = (ae.scene - log2(most < frame ? most : frame)) * 16;
+    if (fabs(c - code) >= 1.5)
+        code = (int)floor(c + 0.5);
+    return code < 0 ? 0 : code;
+}
+
 static void ae_init(int fd) {
     ae.fd = -1;
     ae.luma = 0;
+    ae.scene = -1;
+    scene_ctrl = ctrl_by_name(hi_st.isp, "Exposure Histogram");
+    scene_levels_ctrl = ctrl_by_name(hi_st.isp, "Exposure Histogram Thresholds");
+    static const uint8_t first[4] = {8, 16, 32, 64};
+    if (!scene_levels_ctrl || scene_levels_set(first) < 0) {
+        log_warn("capture: no exposure histogram (%u %u: %s), HDR by the gain in use", scene_ctrl,
+                 scene_levels_ctrl, strerror(errno));
+        scene_ctrl = 0;
+    }
+    ae.dgain = ae.dgain_max = ae.comp = ae.steady = ae.hold = ae.moving = 0;
+    int one, most;
+    if (ctrl_range(hi_st.isp, V4L2_CID_DIGITAL_GAIN, &one, &most) == 0 && one > 0) {
+        ae.dgain_max = (int)(log2((double)most / one) * 16);
+        ctrl_set(hi_st.isp, V4L2_CID_DIGITAL_GAIN, one);
+    }
     // The sensor's own frame length first: a uvcd before this one may have
     // left frames long (the long shutter setting), and the exposure's range
     // follows the blanking
@@ -281,6 +678,16 @@ static void ae_init(int fd) {
         log_warn("capture: no exposure controls, auto exposure off");
         return;
     }
+    if (ae.gain_min < AE_GAIN_LEAST && ae.gain_max > AE_GAIN_LEAST)
+        ae.gain_min = AE_GAIN_LEAST;
+    if (ae.gain < ae.gain_min) {
+        // (The same light with it: the exposure shorter by as much)
+        int e = (int)(ae.expo / pow(2, gain_ev(ae.gain_min) - gain_ev(ae.gain)));
+        ae.expo = e < ae.expo_min ? ae.expo_min : e;
+        ae.gain = ae.gain_min;
+        ctrl_set(fd, V4L2_CID_EXPOSURE, ae.expo);
+        ctrl_set(fd, V4L2_CID_ANALOGUE_GAIN, ae.gain);
+    }
     // (Without the blanking control the long shutter setting only fails to
     // lengthen the frames)
     ae.fd = fd;
@@ -288,11 +695,20 @@ static void ae_init(int fd) {
 
 // ISP settings
 
-// Protect's HDR setting, Off, Medium, High (isp.c): Iridix off, at 64 and at
-// 128 (at 32 the change is hard to see), and less of it as the analog gain
-// goes up, none from 16x: in the dark it lifts the noise to a grey picture
-// (mean luma 56 for 16 without it, at full gain), which also kept the
-// exposure figure from ever reading night.
+// Protect's HDR setting, Off, Medium, High (isp.c): Iridix off, at 32 and at
+// 64 (more makes a haze: black at 60 of 255 for 64), and less of it as the
+// scene needs more gain (light_code), none from 16x: in the dark it lifts
+// the noise to a grey picture (mean luma 56 for 16 without it, at full
+// gain).
+//
+// Iridix lifts the mean, and auto exposure lowers the gain for it: the
+// exposure figure reads a lighter scene, by 2.5 stops for 64 in an IR
+// night. Where the figure is read for the day, at night with the LEDs off,
+// Iridix is what those readings have been tuned with whatever the setting:
+// 32, less with the gain in use. With High set at night it went by that
+// gain to 64, the figure under the day level, and the look without the
+// LEDs read day by the lift alone: day for 8 s (2026-11-26). In day mode
+// it is off before the figure gets to the night level.
 static void apply_drc(void) {
     static int ctrl = -1, last = -1;
     int fd = hi_st.isp;
@@ -300,10 +716,43 @@ static void apply_drc(void) {
         ctrl = ctrl_by_name(fd, "Dynamic Range Compression");
     if (!ctrl)
         return;
-    int full = params.wdr <= 0 ? 0 : params.wdr == 1 ? 64 : 128;
+    int look = night && !leds;
+    int full = params.wdr <= 0 ? 0 : params.wdr == 1 || look || ae.scene < 0 ? 32 : 64;
+    // More of it where the target is lowered for the highlights, half as
+    // much again for a stop
+    if (full && ae.fd >= 0 && !night)
+        full += ae.comp;
     // Gain codes are 16 an octave: all of it up to 2x, down to none at 16x
-    int g = ae.fd < 0 ? 0 : ae.gain;
-    int v = g <= 16 ? full : g >= 64 ? 0 : full * (64 - g) / 48 / 8 * 8;
+    int g = light_code(look);
+    int v = g <= 16 ? full : g >= 64 ? 0 : full * (64 - g) / 48;
+    if (look || ae.scene < 0)
+        v = v / 8 * 8;
+    if (v != last)
+        ctrl_set(fd, ctrl, v);
+    last = v;
+}
+
+// The tone curve's added contrast halves the slope of the shadows and of
+// the highlights. A picture short of light is mostly shadows: all of it up
+// to where the scene needs a gain of 4x (code 32, light_code), down to
+// plain sRGB at 16x, in eight steps (each rewrites the ISP's table). A
+// scene with more range than the sensor needs both ends.
+static void apply_tone(void) {
+    static int ctrl = -1, last = -1;
+    int fd = hi_st.isp;
+    if (ctrl < 0)
+        ctrl = ctrl_by_name(fd, "Tone Curve Contrast");
+    if (!ctrl)
+        return;
+    // (By the gain in use where the exposure is read for the day, as Iridix)
+    int g = light_code(night && !leds);
+    int v = g <= 32 ? 128 : g >= 64 ? 0 : (64 - g) / 4 * 16;
+    // And half of it for a stop off the target for the highlights, with
+    // every step of that: in steps of a quarter stop the picture changed
+    // enough at each for auto exposure to move and the step to be taken back
+    int c = ae.fd < 0 ? 128 : 128 - ae.comp * 4;
+    v = v < c ? v : c;
+    v = v < 0 ? 0 : v;
     if (v != last)
         ctrl_set(fd, ctrl, v);
     last = v;
@@ -320,15 +769,36 @@ static int level(int fd, unsigned id, int v) {
     return ctrl_set(fd, id, x);
 }
 
-static void apply_isp(void) {
+// Protect's brightness and contrast (0-100, 50 the driver's default) on the
+// black-stretched picture, as one offset and gain: the driver puts out
+// y * c / 128 + 128 - c + b, and (y - black) * 255 / (255 - black) is to go
+// through that with Protect's two settings.
+static void apply_levels(void) {
     int fd = hi_st.isp;
-    level(fd, V4L2_CID_BRIGHTNESS, params.brightness);
-    level(fd, V4L2_CID_CONTRAST, params.contrast);
-    int b, c;
+    struct v4l2_queryctrl qb = {.id = V4L2_CID_BRIGHTNESS}, qc = {.id = V4L2_CID_CONTRAST};
+    if (xioctl(fd, VIDIOC_QUERYCTRL, &qb) < 0 || xioctl(fd, VIDIOC_QUERYCTRL, &qc) < 0)
+        return;
+    int v = params.brightness < 0 ? 0 : params.brightness > 100 ? 100 : params.brightness;
+    int bu = v <= 50 ? qb.minimum + (qb.default_value - qb.minimum) * v / 50
+                     : qb.default_value + (qb.maximum - qb.default_value) * (v - 50) / 50;
+    v = params.contrast < 0 ? 0 : params.contrast > 100 ? 100 : params.contrast;
+    int cu = v <= 50 ? qc.minimum + (qc.default_value - qc.minimum) * v / 50
+                     : qc.default_value + (qc.maximum - qc.default_value) * (v - 50) / 50;
+    int c = cu * 255 / (255 - black);
+    c = c > qc.maximum ? qc.maximum : c;
+    int b = bu + (c - cu) - black * c / 128;
+    b = b < qb.minimum ? qb.minimum : b > qb.maximum ? qb.maximum : b;
+    ctrl_set(fd, V4L2_CID_BRIGHTNESS, b);
+    ctrl_set(fd, V4L2_CID_CONTRAST, c);
     if (ctrl_get(fd, V4L2_CID_BRIGHTNESS, &b) == 0 && ctrl_get(fd, V4L2_CID_CONTRAST, &c) == 0) {
         adj_brightness = b;
         adj_contrast = c;
     }
+}
+
+static void apply_isp(void) {
+    int fd = hi_st.isp;
+    apply_levels();
     // Black and white at night (the IR cut filter is out)
     level(fd, V4L2_CID_SATURATION, night ? 0 : params.saturation);
     level(fd, V4L2_CID_SHARPNESS, params.sharpness);
@@ -336,6 +806,7 @@ static void apply_isp(void) {
     // Temporal noise reduction follows the same setting (50: the driver's default)
     level(fd, ctrl_by_name(fd, "Temporal Noise Reduction"), params.denoise);
     apply_drc();
+    apply_tone();
 }
 
 // Streams
@@ -527,8 +998,19 @@ static void jpeg_encode(unsigned i, const struct v4l2_buffer *ib) {
 
 // Serve the requests that need this ISP frame (before it goes back)
 static void serve(struct stream *s, unsigned i, const struct v4l2_buffer *ib, unsigned seq) {
-    if (s == &lo_st && seq % 2 == 0)
-        ae_step(scene_luma(mean_luma(s->map[i], s->width, s->height, s->bpl)));
+    if (s == &lo_st && seq % 2 == 0) {
+        // (The levels as put out; at most 254, 255 being the clipped ones)
+        int p1, p5, over = 0, near, high = output_luma(HIGH_LUMA), room = output_luma(HIGH_ROOM);
+        high = high > 254 ? 254 : high < 1 ? 1 : high;
+        room = room > high ? high : room < 0 ? 0 : room;
+        unsigned luma = mean_luma(s->map[i], s->width, s->height, s->bpl, &p1, &p5, high, &over,
+                                  room, &near);
+        // (Aiming at the mean of the black-stretched picture instead: at
+        // night the gain went from 8x to 19x and the veil with it, past
+        // what the stretch takes away, 2026-11-12)
+        ae_step(scene_luma(luma), over, near);
+        black_step(p1, p5);
+    }
     if (!jpeg_want && !raw_want)
         return;
     pthread_mutex_lock(&req_lock);
@@ -726,7 +1208,7 @@ static int wait_served(volatile int *want) {
 int capture_v4l2_exposure(void) {
     if (!running || ae.fd < 0 || !ae.luma)
         return -1;
-    double ev = log2(ae.expo) + gain_ev(ae.gain) + log2((double)AE_TARGET / ae.luma);
+    double ev = log2(ae.expo) + gain_ev(ae.gain) + ae.dgain / 16.0 + log2(ae_target() / ae.luma);
     // On the scale of the auto shutter setting: with a shorter longest
     // exposure the camera runs out of light sooner and night comes sooner,
     // with a longer one later
@@ -804,6 +1286,14 @@ void capture_v4l2_night(int on) {
     log_info("capture: %s mode", on ? "night" : "day");
 }
 
+void capture_v4l2_leds(int on) {
+    pthread_mutex_lock(&life_lock);
+    leds = on;
+    if (running)
+        apply_isp();
+    pthread_mutex_unlock(&life_lock);
+}
+
 #else  // no V4L2 on this host
 
 int capture_v4l2_available(void) { return 0; }
@@ -814,5 +1304,6 @@ int capture_v4l2_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma) { ret
 int capture_v4l2_exposure(void) { return -1; }
 void capture_v4l2_isp(const struct isp_params *p) {}
 void capture_v4l2_night(int on) {}
+void capture_v4l2_leds(int on) {}
 
 #endif

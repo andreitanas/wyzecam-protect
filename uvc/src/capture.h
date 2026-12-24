@@ -37,6 +37,10 @@ void capture_isp(const struct isp_params *p);
 // The ISP's night mode (black and white, night tuning) or day mode.
 void capture_night(int night);
 
+// The IR LEDs are on or off: at night without them the exposure is read
+// for the day, and the picture settings stay out of that reading.
+void capture_leds(int on);
+
 // The exposure the scene needs, as the vendor ISP's "exposure log2 id"
 // (log2(integration lines x gain) x 65536; daynight.h), or -1 when the
 // pipeline is not running.

@@ -4,7 +4,13 @@
 //   isptool w addr value           write one
 //   isptool dump                   VIC, interrupt controller and ISP core
 //   isptool watch ms addr[:words]...  the same words every ms, a line a sample
-//   isptool ctrl name [value]      get or set a control of any video node
+//   isptool changes ms addr[:words]...  the words that change, as they do,
+//                                  looked at every ms: a line "time addr old
+//                                  new" each; without those that change all
+//                                  the time (in the first two seconds)
+//   isptool ctrl name [value]      get or set a control of any video node or subdevice
+//   isptool ctrls ms name...       the controls that change, as they do,
+//                                  looked at every ms: "time name old new"
 //   isptool input                  what the ISP measures of its input for a
 //                                  second: line and frame sizes and the
 //                                  blanking between them. Even blanking means
@@ -39,10 +45,53 @@ static void range(uint32_t from, uint32_t to) {
     }
 }
 
+static int ctrls(int ms, int n, char **names) {
+    enum { MOST = 16 };
+    int fds[MOST], last[MOST];
+    unsigned ids[MOST];
+    n = n > MOST ? MOST : n;
+    for (int i = 0; i < n; i++) {
+        fds[i] = -1;
+        for (int d = 0; d < 16 && fds[i] < 0; d++) {
+            char path[32];
+            snprintf(path, sizeof(path), d < 8 ? "/dev/video%d" : "/dev/v4l-subdev%d", d % 8);
+            int fd = open(path, O_RDWR);
+            if (fd < 0)
+                continue;
+            struct v4l2_queryctrl q = {.id = V4L2_CTRL_FLAG_NEXT_CTRL};
+            while (fds[i] < 0 && ioctl(fd, VIDIOC_QUERYCTRL, &q) == 0) {
+                if (!strcmp((char *)q.name, names[i])) {
+                    fds[i] = fd;
+                    ids[i] = q.id;
+                }
+                q.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
+            }
+            if (fds[i] < 0)
+                close(fd);
+        }
+        if (fds[i] < 0)
+            return fprintf(stderr, "no control %s\n", names[i]), 1;
+        last[i] = -(1 << 30);
+    }
+    for (;;) {
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        for (int i = 0; i < n; i++) {
+            struct v4l2_control c = {.id = ids[i]};
+            if (ioctl(fds[i], VIDIOC_G_CTRL, &c) < 0 || c.value == last[i])
+                continue;
+            printf("%ld.%03ld %s %d %d\n", (long)t.tv_sec, t.tv_nsec / 1000000, names[i], last[i], c.value);
+            last[i] = c.value;
+        }
+        fflush(stdout);
+        usleep(ms * 1000);
+    }
+}
+
 static int ctrl(const char *name, const char *value) {
-    for (int n = 0; n < 8; n++) {
+    for (int n = 0; n < 16; n++) {
         char path[32];
-        snprintf(path, sizeof(path), "/dev/video%d", n);
+        snprintf(path, sizeof(path), n < 8 ? "/dev/video%d" : "/dev/v4l-subdev%d", n % 8);
         int fd = open(path, O_RDWR);
         if (fd < 0)
             continue;
@@ -68,9 +117,11 @@ static int ctrl(const char *name, const char *value) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: isptool r addr [words] | w addr value | dump | input | watch ms addr[:words]... | ctrl [name [value]]\n");
+        fprintf(stderr, "usage: isptool r addr [words] | w addr value | dump | input | watch ms addr[:words]... | changes ms addr[:words]... | ctrl [name [value]] | ctrls ms name...\n");
         return 2;
     }
+    if (!strcmp(argv[1], "ctrls") && argc > 3)
+        return ctrls(atoi(argv[2]), argc - 3, argv + 3);
     if (!strcmp(argv[1], "ctrl"))
         return ctrl(argc > 2 ? argv[2] : NULL, argc > 3 ? argv[3] : NULL);
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
@@ -101,6 +152,39 @@ int main(int argc, char **argv) {
         printf("%u frames, %u-%u x %u-%u, blanking %u-%u between lines, %u-%u between frames (ISP clocks): %s\n",
                v[7], v[0], v[1], v[4], v[5], v[8], v[9], v[12], v[13], ok ? "in step" : "OUT OF STEP");
         return !ok;
+    } else if (!strcmp(argv[1], "changes") && argc > 3) {
+        enum { MOST = 4096 };
+        static uint32_t addr[MOST], last[MOST];
+        static uint8_t busy[MOST];
+        int ms = atoi(argv[2]), n = 0;
+        for (int i = 3; i < argc; i++) {
+            char *end;
+            uint32_t a = strtoul(argv[i], &end, 0), w = *end == ':' ? strtoul(end + 1, NULL, 0) : 1;
+            for (uint32_t k = 0; k < w && n < MOST; k++)
+                addr[n++] = a + 4 * k;
+        }
+        for (int i = 0; i < n; i++)
+            last[i] = rd(addr[i]);
+        struct timespec t0, t;
+        clock_gettime(CLOCK_REALTIME, &t0);
+        for (;;) {
+            usleep(ms * 1000);
+            clock_gettime(CLOCK_REALTIME, &t);
+            int learning = t.tv_sec - t0.tv_sec < 2;
+            for (int i = 0; i < n; i++) {
+                uint32_t v = rd(addr[i]);
+                if (v == last[i])
+                    continue;
+                if (learning) {
+                    if (busy[i] < 255)
+                        busy[i]++;
+                } else if (busy[i] < 3) {
+                    printf("%ld.%03ld %08x %08x %08x\n", (long)t.tv_sec, t.tv_nsec / 1000000, addr[i], last[i], v);
+                }
+                last[i] = v;
+            }
+            fflush(stdout);
+        }
     } else if (!strcmp(argv[1], "watch") && argc > 3) {
         int ms = atoi(argv[2]);
         for (;;) {

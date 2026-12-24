@@ -98,13 +98,18 @@ find the places) and its web UI's
 (`node_modules/@ubnt/unifi-protect-ui-internal/dist/vantage.js`), and from
 the `cameras` table. uvcd's side (`uvc/src/talkback.c`, `talkdec.c`) plays
 the web UI's talk on the second camera's speaker (2026-11-10, Opus in RTP,
-payload type 111, about 3% of the packets lost). The iOS app's talk does
-not: it opens `/ws/talkback` (Protect logs "Talkback using UDP/AAC" and
-"Talkback channel opened"), Protect sends the camera one 11-byte ADTS
-datagram, and nothing follows for as long as the channel is open. Whether
-the app sends Protect no audio or Protect does not pass it on is not
-known; the same button on a UniFi camera with a speaker has not been
-tried.
+payload type 111, about 3% of the packets lost). The iOS app's talk did
+not at first: it opened `/ws/talkback` (Protect logs "Talkback using
+UDP/AAC" and "Talkback channel opened"), Protect sent the camera one
+11-byte ADTS datagram, and nothing followed for as long as the channel was
+open. To a G4 Instant the same app's talk comes as Opus in RTP, like the
+web UI's (captured on the NVR, 2026-11-11: payload type 111, a packet
+every 20 ms). What differed in the two cameras' `featureFlags` was
+`hasAec`, made from the hello's `features.aec`: with uvcd reporting `aec`
+the iOS app's talk arrives as Opus and plays (two talks, 186 and 84
+frames, 3 packets lost; the user heard it on the speaker later that day).
+Which side reads the flag, the app or Protect,
+was not looked for.
 
 - **Having a speaker.** Protect makes a camera's `featureFlags` from the
   hello's `features` at every connection (`ubntAvclientHello`, then
@@ -158,7 +163,8 @@ tried.
   reordering); `uvc/build/test_talkback listen aac out.raw` takes the
   camera's place on the Mac. `make -C uvc test` runs both formats through
   lost, swapped and re-cut datagrams.
-- **Not known**: why the iOS app's talk carries no audio (above); whether
+- **Not known**: why the iOS app's AAC talk carries no audio (above; it is
+  what a camera without `aec` gets); whether
   UniFi OS's RTP is ever stereo or uses DTX (uvcd's decoder takes these).
 
 ## Feature flags and the HDR setting

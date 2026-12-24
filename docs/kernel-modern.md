@@ -25,7 +25,7 @@ them to H.264 and JPEG, and uvcd streams them to Protect (2026-10-28). Read
 | WiFi, RTL8189FS on MSC1 | jwrdegoede/rtl8189ES_linux (out of tree), cfg80211 module; SDIO transfers by DMA | runs: WPA, DHCP, SSH; with both streams going out, the kernel's share of the CPU went from 31% (PIO) to 11% (DMA) |
 | Squashfs root on mtdblock2 | `image/build.sh`, `image/flash.sh` | runs; installed over SSH |
 | Sensor JX-F22/JX-F23 | ours, `jxf2x` (patch 0011; register tables from Ingenic's GPL sensor drivers) | runs (JX-F22): 1080p, exposure, gain, mirror and flip controls |
-| ISP | ours, `t20-isp` (patch 0012), from [`t20-isp-hardware.md`](t20-isp-hardware.md) | runs: 1920x1080 NV12 at 24.6 fps in colour: black level, auto white balance, colour matrix, sRGB gamma, noise reduction, sharpening, brightness/contrast/saturation |
+| ISP | ours, `t20-isp` (patch 0012), from [`t20-isp-hardware.md`](t20-isp-hardware.md) | runs: 1920x1080 NV12 at 24.6 fps in colour: black level, auto white balance, colour matrix, tone curve, noise reduction, sharpening, brightness/contrast/saturation |
 | JPEG encoder (VPU) | ours, `t20-vpu` (patch 0013; the VPU sequence and Huffman table from Ingenic's GPL X1000/T31 drivers) | runs: 1080p NV12 to JPEG in 10.7 ms, from a file or an ISP frame as a dma-buf |
 | H.264 encoder (VPU) | ours, `t20-vpu` (patch 0013; register names from Ingenic's GPL Helix encoder, the T20's values in [`t20-isp-hardware.md`](t20-isp-hardware.md)) | runs: 1080p Main profile, CABAC, I and P frames, 16 ms a frame in the VPU, constant QP or bit rate; streams pass strict ffmpeg decoding |
 | Audio | mainline `jz4740-i2s` (T20 variant) and `dma-jz4780`, our `t20-codec` (patches 0014, 0015; sequences from Ingenic's GPL OSS driver) | runs: the microphone at 8-96 kHz through `/dev/dsp` (OSS emulation) or ALSA; `audiorec` records it; uvcd high-passes and amplifies it in software. Written, builds, not run (2026-11-10): the speaker (the DAC, the amplifier's GPIO; `audioplay`) |
@@ -38,8 +38,8 @@ the 3.10 branches of the init scripts are gone; uvcd is 523 KB smaller. Everythi
 and nothing tested the other path any more. The tag `vendor-kernel` is the
 last commit run on OpenMiko's kernel; a `demo.bin` built there (kept as
 `deploy/recovery-vendor-kernel-demo.bin`, ignored, and on the test camera's
-SD card) is still the proven recovery image, because installing this
-kernel's `demo.bin` with the setup button has not been tried yet.
+SD card) is the proven recovery image. This kernel's `demo.bin` installs
+with the setup button too (2026-11-10, and again in December 2026).
 `image/flash.sh` still works from a camera running the vendor-kernel image.
 The scripts lost their `-modern` suffix the same day: `image/build.sh` and
 `image/flash.sh` are this kernel's, and the image is in `build/image/`.
@@ -101,7 +101,8 @@ new kernel and a serial console attached:
   RAW16 (4.1 MB):** RAW16 removed only 30-75% of the noise GEN32 removes at
   full gain ([`t20-isp-hardware.md`](t20-isp-hardware.md)), night pictures
   are where that matters, and the memory is not short (about 45 MB free
-  with uvcd streaming).
+  with uvcd streaming). Turned round on 2026-11-25: GEN32 gave the
+  [frames shifted sideways](#frames-shifted-sideways).
 - uvcd streams on this kernel (2026-10-28) through `src/capture_v4l2.c`
   (below), not through a libimp of our own as first planned.
 - Audio (2026-10-28): the microphone in the kernel (patches 0014, 0015) and in
@@ -166,8 +167,7 @@ new kernel and a serial console attached:
   not switch; see [Night mode](#night-mode). It does now. Not yet watched
   over a whole night.
 - Next: shading (needs a flat field), and in talkback: the iOS app
-  (Protect relays one 11-byte datagram a talk and no speech; to be compared
-  with a UniFi camera), a click when a talk starts, and 0.2 to 0.4 s
+  (it works once the camera reports `aec`, 2026-11-11), a click when a talk starts, and 0.2 to 0.4 s
   skipped at the start of the test sender's tones. The picture: flat and
   weak in colour in lamp light (the user set brightness 45, contrast 60),
   hot pixels in the dark ([Night mode](#night-mode)).
@@ -260,7 +260,8 @@ by the ISP and VPU drivers through the DMA API. A plain reserved pool
 (`no-map`, the first version) rounds every allocation up to a power of two
 (4 MB for a 3 MB 1080p frame) and filled up with the streams alone; CMA
 allocates to the page, so Temper's 8.3 MB frame buffer fits too (uvcd
-running: 30.6 of 32 MB used), and Linux uses the free part for movable
+running: 30.6 of 32 MB used; the buffer is 4.1 MB since 2026-11-25), and
+Linux uses the free part for movable
 pages. CMA costs 37 KB of kernel.
 
 ## Boot with the vendor U-Boot
@@ -555,6 +556,13 @@ stream's audio track goes on, silent. Lowering the gain by a fixed amount
 instead would leave the echo audible; an echo canceller is the real
 answer and a larger piece of work.
 
+**Decision (2026-11-11): uvcd reports echo cancelling (`aec`) with its
+speaker.** Without the flag the iOS app's talk never reached the camera;
+with it the app talks in Opus, as it does to a UniFi camera
+([`protect-streaming.md`](protect-streaming.md#talkback)). What uvcd has
+for it is the muting above, which does what the flag promises the
+listener: no echo of their own voice.
+
 ### Object detector
 
 uvcd runs Yolo-Fastest 1.1 (COCO, ncnn) on the 640x360 raw frames while
@@ -742,6 +750,10 @@ when the switch changes, or Protect keeps the camera's image settings
 locked; and it keeps the switch in its state file (`HDR=`), because
 Protect sends it only when it changes.
 
+Since 2026-11-11 Medium is 32 and High 64, with a tone curve that has more
+contrast ([Night mode](#night-mode), the notes on the picture): 64 and 128
+left a grey haze over a dim room with a window.
+
 ### Night mode
 
 uvcd switches to night when its exposure figure (log2 of exposure lines x
@@ -804,12 +816,362 @@ at the target in colour, Frame Clarity dark and then night.
   followed.
 - Hot pixels show at long exposures and full gain: the ISP's defect pixel
   block is bypassed.
+- **Decision (2026-11-11): every white balance gain is multiplied by 1.34
+  (`T20_ISP_WHITE_GAIN`), and the AWB leaves clipped pixels out.** Facing a
+  window, the blown-out sky was pink: the JX-F22's pixels saturate at about
+  three quarters of the ISP's full scale
+  ([`t20-isp-hardware.md`](t20-isp-hardware.md)), so green, with a gain of
+  1, stopped there while red and blue, with gains of 1.5 and 1.3, went on
+  to the top. With the gain the sky is white. The grey-world statistics now
+  stop at 960 of 1023, so a blown-out area no longer counts as grey; in
+  that scene this moved the gains by 2 to 4%. Tried live on the second
+  camera with the module loaded from /tmp
+  (`uvc/build/av-debug/2026-11-11-picture-calibration/`).
+- The same scene next to a G4 Instant: ours is hazy (the darkest tenth of
+  the picture at 42 of 255 against 17 to 30) and flat. The haze is
+  Iridix's: bypassed, the darkest tenth is at 1.
+- **Decision (2026-11-11): the tone curve is sRGB followed by v - sin(2 pi
+  v) / (4 pi), and HDR Medium and High are Iridix at 32 and 64** (they were
+  64 and 128, [WDR](#wdr)). The curve has half of sRGB's slope at black and
+  white and one and a half times in the middle; with it and Iridix at 32
+  the same scene at Protect's middle brightness and contrast has its
+  darkest tenth at 37 and reads much as the user's brightness 45 and
+  contrast 60 to 70 did before, which were making up for the haze. The
+  user looked at it live and called it the right direction. Still unlike
+  the G4 Instant: its blacks are deeper, and it keeps more of the sky,
+  where our exposure aims at the mean of a mostly dark room.
 - Tried and ruled out for the flat, weakly coloured picture in lamp light:
   the black level. With the lens covered, at full gain and four frames'
   exposure, the picture is black with the sensor offset anywhere from 40
   to 200. Suspected instead: the placeholder colour matrix (one saturation
   of 1.6 for every light) and the plain sRGB curve; to be compared with a
   UniFi camera on one scene in daylight.
+- **Decision (2026-11-11): uvcd stretches the black of the picture.** A
+  veil of stray light lifts the whole picture, most of all the IR LEDs'
+  own light at night, where the darkest part of the scene came out at 78
+  of 255. The level that 1% of the scene is below, less 6, is taken to
+  black with white staying where it is, at most 80, through the same
+  offset and gain as Protect's brightness and contrast. Over the night of
+  2026-11-11 the darkest 1% of the picture was at 9 and the median at 63,
+  next to the G4 Instant's 40 and 66.
+- **A day next to the G4 Instant (2026-11-12)**, pairs cut from both
+  cameras' recordings on the NVR every 5 to 30 minutes
+  (`tools/campair.py --at`, `uvc/build/av-debug/2026-11-12-day-pairs/`).
+  By day ours had 14.5 to 17.5% of the picture clipped and a median of 45
+  to 65, the G4 Instant 5 to 12% and 67 to 91: ours exposes for the dim
+  room, the sky and half the garden are white, and the room is darker all
+  the same. Ours went to day at 07:28, 26 minutes after the G4 Instant,
+  with the window blown out in black and white meanwhile, and to night at
+  16:52, a few minutes before it. Outdoors ours is green where the other is
+  neutral (a roof 168, 182, 167 against 178, 161, 168; concrete 165, 182,
+  150 against 221, 212, 202), and the maroon window frames are teal: the
+  colour matrix keeps grey grey, so this is the white balance, whose grey
+  world is half woodwork here. Not yet changed: it needs daylight.
+- **Decision (2026-11-12): auto exposure lowers its target where the
+  picture is clipped, if that helps.** With more than 5% of the picture
+  clipped the target luma comes down a sixteenth of a stop four times a
+  second, by at most a stop with HDR Medium (half a stop with HDR off,
+  one and a half with High; only with High since 2026-11-25, below), and
+  goes back with less than 2% clipped.
+  Half a stop down, at a settled exposure, the clipped part must be a
+  sixth smaller than it was, or the target goes back up and stays until
+  the scene changes: a white thing near the IR LEDs is stops over, and a
+  whole stop took it from 9.9% to 9.5% and only darkened the room. For
+  the shadows the tone curve gives up half of its added contrast for a
+  stop (below), and by day Iridix rises by half its Medium strength.
+  Seen at night only so far; the day is to be read from the recordings.
+- **Decision (2026-11-25): each step of the target is judged on a picture
+  that shows the one before, and auto exposure glides.** By day the above
+  hunted: the exposure went from 108 to 156 lines and back every two
+  seconds, the picture's mean from 79 to 92 (the owner saw it; the NVR's
+  recording of 11:00 shows it, that of noon the day before, with the
+  target never lowered, is steady at 106). Three things together, in
+  `capture_v4l2.c`:
+  - A change of exposure shows in the frames measured 3 to 5 frames on.
+    Auto exposure stepped every 2 frames, so two and three times for one
+    error, and back. It now waits 3 measurements (240 ms) after any change.
+  - The target went down a sixteenth of a stop four times a second
+    whatever auto exposure did, and auto exposure leaves the luma alone
+    within a tenth of the target: the steps added up unseen, then the
+    exposure jumped. Now a step is taken only with the luma at its target,
+    and after one the exposure goes on to within 3% of the new target. The
+    first version of this, which moved the exposure by the same factor as
+    the target, was not enough: the luma follows the exposure by a third
+    to a half of it here (the tone curve, the clipped sky), so it still
+    ran out of the tenth every few steps.
+  - Out of the tenth, auto exposure moved by the whole error at once, a
+    visible jump each time. Within a quarter of a stop it now goes in
+    steps of a sixteenth or two until within 3%.
+  And two faults this uncovered:
+  - The verdict "it does not help" was given half a stop down with the
+    luma still far over its target (the steps had kept auto exposure from
+    its turn), so by day the target went straight back and the sky stayed
+    white, as on 2026-11-24. Judged with the luma at its target, half a
+    stop took the clipped part from 15% to nothing here.
+  - Back up with less than 2% clipped: a sky right at the limit is 15% at
+    one step and nothing at the next, so the target went up and down
+    between the two. It goes back up now with less than 2% of the picture
+    at 225 or over, which leaves room for the step, and not within 10 s
+    of a step down. The tone curve follows every step of the target
+    instead of every fourth: at each fourth the picture changed enough for
+    auto exposure to move.
+  After it, by day: the target 7 sixteenths down within 10 s of the
+  start, then no change of exposure in seven minutes, the mean 80 to 84,
+  nothing clipped where it was 15%
+  (`uvc/build/av-debug/2026-11-25-ae-hunting/`). Not seen yet: the night.
+- **Decision (2026-11-25): the target is lowered for the highlights only
+  with HDR High** (by up to a stop and a half, as before; not at all with
+  Off and Medium, where it was half a stop and a stop). The owner, with
+  the two side by side (view-three-looks.jpg there: sky white and the
+  mean at 97; sky and clouds kept and the mean at 81, the tone curve and
+  Iridix flatter for the shadows), took the first: brighter and crisper.
+  It is also what Medium gave by day until now, the verdict above having
+  always sent the target back. With Medium after it: one exposure for
+  three minutes, the mean 97 to 101. Flashed 2026-11-25 20:58 UTC.
+- **Decision (2026-11-26): Iridix and the tone curve go by the light of
+  the scene, read from the ISP's exposure histogram, not by the gain in
+  use; and where the exposure is read for the day, Iridix is what those
+  readings were tuned with.** The first time HDR High was set (04:25, IR
+  night, a white sill lit by the LEDs in front) Iridix went to 64, auto
+  exposure lowered the gain for the lifted mean, and the lower gain
+  undid more of Iridix's fade with the gain: from gain code 40 to 0 in
+  80 s, the picture a sawtooth of 72 > 82 > 64 as each step of 8 of
+  Iridix came and auto exposure answered it. The exposure figure fell
+  with the gain from 853,118 to 689,177, under the day level, so the
+  LEDs went off for a look, and with Iridix full the dark room read
+  737,475: day for 8 s. It is the item below again, by Protect's setting
+  this time.
+  - The histogram is of what the sensor gives, before Iridix
+    (t20-isp-hardware.md), so nothing done to the picture comes back
+    through it. The driver has it as two controls; uvcd takes the middle
+    of the scene from it (below), with the exposure that made the frame
+    known (not while a change is on its way). As the exposure the scene
+    needs, in stops, set so that with Medium in that IR night it is the
+    old figure (853,000 for 853,118 to 866,077; in colour under the lamp
+    1,045,635 for 1,068,988). The fade is on that, as a gain code at the
+    longest exposure of a frame, moved by a code and a half or more, and
+    looked at with every histogram, not only when the exposure moves. The
+    figure is followed over 3 s (a stop off, at once): one reading is a
+    code either way of the last, and Iridix went a step up and down every
+    few seconds where its fade begins.
+    Without the controls (an older driver) it is the gain in use and High
+    is Medium's 32.
+  - The middle of the scene is the geometric mean of the levels that 40,
+    50, 60 and 70% of the frame are below, and the histogram's four
+    thresholds are kept at those levels, each found between its
+    neighbours. The first version had the thresholds fixed at 8, 16, 32
+    and 64 and took the median between them, and failed the first
+    morning: a dim room with a window in it had 55% of the frame under
+    8, the median found inside that bin was 6 to 8 at any exposure, so
+    the figure was the exposure in use plus two stops and a half, Iridix
+    went by the exposure in use, and High (Iridix 64, and 9 or 10 more
+    with the target lowered for the sky) wandered from 410 lines with
+    Iridix 74 to gain code 22 with Iridix 6 and back in half an hour, the
+    mean luma held all the while (view-day-high-0745-0808-0814.jpg).
+    Measured on that scene later in the morning, uvcd stopped: at a
+    fixed strength the mean answers to the exposure well enough, 28% a
+    stop without Iridix and 17% at 64 (mean-luma-day.txt), so auto
+    exposure stays on the picture's mean and only the figure had to be
+    made the scene's. With the levels followed, and the target luma
+    moved by hand to push the exposure a stop down and 2.8 stops up
+    under one light, the figure moves a tenth of that
+    (scene-bias-test.txt); with the figure shifted by hand to put Iridix
+    at 16 to 40 by day, one overshoot of the exposure at each shift and
+    then nothing but single steps as the clouds came (the same test
+    showed the figure following the light: 100 lines to 375 at full
+    strength in ten minutes). Shares over 70% are the sky's in that scene
+    (from 75%) and the white near the LEDs' at night (from 87%); under
+    40% the frame is at 2 and 3 of 255 with High, not to be told from
+    black, which is 2 by day at gain code 0 (hist-black.txt), taken as 2
+    everywhere.
+  - At night with the LEDs off (a look, or the LEDs off by Protect's
+    setting) Iridix is 32 fading with the gain in use, in steps of 8, and
+    the tone curve by that gain too, for Medium and High alike: the day
+    level and the short-day rule were tuned on those readings. In day
+    mode both are off before the figure reaches the night level.
+  - The target is not lowered for the highlights at night, with High
+    either.
+  - With it (uvcd aca061a0, t20-isp.ko 4143f38c, flashed 2026-11-26
+    13:17 UTC): High in that night gain code 38 for Medium's 45, Iridix
+    29 for 8, nothing written in 75 s. The office light (Home Assistant,
+    tools/officelight.sh) at full, then 120, 50, 15 of 255 and off, 100 s
+    each: a look at 4 s (804,551, still dark, Iridix 45 > 16 > 45 around
+    it), day at 38 s (782,794), in day mode gain code 79 and digital 15
+    at 1,068,988, night 1 s after the light went to 120 (1,190,905, "a
+    day of 66 s"), and nothing more written down to off: at 120 and under
+    the light adds nothing to the LEDs'. Every change one way, no step
+    taken back.
+  - High at night is then a little more than Medium, not another
+    picture, and that is as far as Iridix's strength goes: 44, 48 and 54
+    set by hand moved the gain by nothing in 25 s each, and 64 set it
+    falling a code every 0.3 s for as long as it stood (38 to 30 in 2.3
+    s), towards the picture of 04:30 with the gain at 0
+    (view-night-medium-high-runaway.jpg). Under 64 the mean hardly
+    answers to the exposure: what goes darker Iridix lifts back. A night
+    picture of its own for High would be auto exposure by the highlights
+    of the histogram with Iridix for the rest; not done, the owner taking
+    "barely different" at night for this camera.
+  - High by day had the wall left of a window pink and noisy, the one
+    right of it black and a pink band in the last rows
+    (view-high-tracked-1035.jpg). Not Iridix's: 48 for 64 had the same
+    (view-high-64-48-1348.jpg). The sensor's: see the next decision.
+  build/av-debug/2026-11-26-hdr-high/.
+- **Decision (2026-11-26): the analog gain is never under code 16 (2x)**
+  (uvcd's AE_GAIN_LEAST). With the JX-F22's codes 0 to 15 the black level
+  is not one over the frame: over the ISP's 40 at the left and in the
+  last rows, under it at the right. The white balance's gains make the
+  surplus pink and the deficit cuts the shadows off; Iridix shows both,
+  and the auto white balance and the histogram had it in their figures.
+  The same light at half the exposure and code 16, at a quarter and 32
+  or an eighth and 48 has the walls grey on both sides and one histogram
+  (t20-isp-hardware.md; black-gain/, view-gain0-gain16-1447.jpg,
+  view-high-gain0-gain16-1458.jpg in build/av-debug/2026-11-26-hdr-high/).
+  - It costs a stop of exposure time by day, and the sensor's white level
+    is then the converter's and no longer the pixels': the ISP's gain of
+    1.34 for it (T20_ISP_WHITE_GAIN) cuts off 0.4 stop of highlights that
+    the sensor would now give. Left as it is: every level by the
+    histogram is after that gain.
+  - In uvcd and not in the sensor's driver: the driver gives the
+    register's whole range, and v4l2grab and the measurements use it.
+  - The scene's figure, moved over six stops of exposure under one light
+    at code 16, stays within 9,000 (scene-bias-gain16.txt): the histogram's
+    black of 2 holds there. At code 0 the same light read 0.86 stop
+    lighter (551,000 for 607,000), by the surplus at the left.
+  - A line of exposure is a larger step with it: under about 5 lines
+    (full sun on a white wall) a line is more than auto exposure's band.
+    Not seen; the gain's codes 16 to 31 would be the fine steps there.
+  - With it (uvcd b55126c5, flashed 2026-11-27 01:56 UTC; the kernel and
+    t20-isp.ko 4143f38c as before): High steady through the afternoon
+    (Iridix 67, the target 3/16 down, the scene from 600,000 to 729,000
+    as the light went). The dusk was Medium's (Protect left on it): one
+    switch to night, none back. The night's scene within 6,000 of
+    Medium's figure in a dark room (869,483 for 875,384) and within
+    3,000 with the room's lamp on.
+  - High in fading light, not seen by daylight, was replayed after dark:
+    a test build that holds the day and High, the IR filter moved out by
+    hand, the office light from full to off and back, a minute a level
+    (tools/lightsteps.sh, tools/lightreplay.py). The scene from 780,000
+    to 899,000, Iridix 58 to 15, the target up to 9/16 down: every level
+    settled within 5 s, nothing written after, the exposure never turned
+    back. Not seen with High: the scene from 729,000 to 780,000 and from
+    899,000 to the fade's end at 938,600. At the night level (the filter
+    in, 1,052,000) High is Medium: Iridix 0, the target not lowered.
+- Tried with it and dropped: Iridix rising by as much again for a stop.
+  At night the lower gain it brought undid more of Iridix's fade with the
+  gain, and the gain fell from 8x to 1x with a picture all artefacts, on
+  which the probes with the IR LEDs off read 787,000 and switched to day
+  three times in a dark room. And aiming the exposure at the mean of the
+  black-stretched picture: the gain went from 8x to 19x and the veil with
+  it, past the 80 the stretch takes away.
+- **Decision (2026-11-12): the ISP's digital gain, up to 4x, once the
+  sensor's exposure and gain are at their most** (after the long exposure
+  of Best Low Light), and back down first. It is the driver's `Digital
+  Gain` control, on the white balance gains
+  ([`t20-isp-hardware.md`](t20-isp-hardware.md)). A room with one lamp
+  reached half the target at the sensor's most; a G4 Instant's picture of
+  it was bright. The exposure figure counts it as gain, so a scene reads
+  the same with it: a dark room held in day mode read 1,206,700 at full
+  gain and 4x, as it does without, and `NIGHT_EXPOSURE` stays, which now
+  means night when the picture would need more than 2x of it. Hot pixels
+  show more.
+- **Decision (2026-11-12): the tone curve gives up its added contrast as
+  the gain goes up**, all of it up to 4x (gain code 32) and none from 16x
+  (plain sRGB), and half of it for a stop off the exposure target: the
+  driver's `Tone Curve Contrast` control, 0 to 128, mixes the two tables.
+  The added contrast halves the slope of the shadows, and a picture short
+  of light is mostly shadows. In IR light at 8x the picture is the same
+  with it to the eye, at a gain 6 codes lower.
+- uvcd logs the exposure, gain, digital gain, mean luma, lowered target,
+  black level, exposure figure and white balance gains every five minutes
+  and within a minute of a change of a stop, so that a recording can be
+  read against them later (`campair.py --at` does).
+- In the test setup the G4 Instant's IR LEDs light the same scene: a probe
+  with ours off reads 916,000 there and not the dark room's 1,200,000.
+- Tried and dropped (2026-11-24): `NIGHT_EXPOSURE` at 1,010,000, just above
+  the sensor's most, so that night comes before the digital gain. It put a
+  room with a lamp on (1,066,000 in colour, at full gain and 1.76x digital
+  gain) into IR. A lit room belongs in colour; the olive of that picture
+  is the room's own, and what is wrong with it is that it is dark and
+  grainy. 1,070,000 stays, which leaves that room 4,000 under it.
+- **Decision (2026-11-24): after a day of under two minutes, the next one
+  needs a reading a stop lighter than the one that gave it.** A probe reads
+  with the filter out, and the lamp's room read 706,000 to 750,000 so,
+  under `DAY_EXPOSURE`, against 1,066,000 in the day picture: more than
+  the gap between the two thresholds. Once the figure passes
+  `NIGHT_EXPOSURE` each probe gives a day that the figure ends, with two
+  clicks of the filter: three days in ten minutes with the room 4,000
+  under the threshold. The bar is dropped when the night readings stay
+  100,000 darker than that reading for a minute, or a probe reads so: the
+  lamp is off, and dawn has the usual threshold. With the lamp on and the
+  threshold at 1,010,000: one day of 8 s after the restart, then probes of
+  712,000 to 725,000 that left it in night. Not tried: the lamp going off,
+  and a dawn with it on.
+
+### Frames shifted sideways
+
+The owner saw parts of the picture jump sideways now and then. In the
+NVR's recording of 2026-11-24 (the build of 2026-11-12) 1,524 frames have
+everything below some row moved left by 32 to 90 pixels, for one frame
+each, about 76 an hour by day and by night (`uvc/tools/shiftscan.py`
+finds them). Two causes, measured on the camera
+([`t20-isp-hardware.md`](t20-isp-hardware.md), notes and scans in
+`uvc/build/av-debug/2026-11-24-shift/`):
+
+- Temporal noise reduction's frame buffer, nearly all of them. As GEN32 it
+  moves 415 MB/s, and when the CPU keeps the memory bus busy it falls
+  behind and the frame loses pixels: a minute of `dd` on the camera gave
+  412 shifted frames, none with Temper off, and none with the frame buffer
+  as RAW16 (half the traffic).
+- A block switched in or out of the pipeline while a frame passes: one
+  frame each time. uvcd does that to Iridix when the gain crosses code
+  52/53 (Medium) or 58/59 (High), and to Sinter, Temper and the sharpening
+  when Protect's setting goes to 0 or back.
+
+**Decision (2026-11-25): Temper's frame buffer is RAW16 (4.1 MB), in the
+driver, and its threshold stays 64.** The night of 2026-11-24 on RAW16 (by
+register writes) had no shifted frame in 871,000, where the night before
+had 693 from midnight to 08:00; the driver with it had none in a minute
+of `dd`. The cost is noise at high gain: at gain code 79 on a still scene
+the frame-to-frame noise is 5.1 without Temper, 2.5 with GEN32 and 3.3
+with RAW16 (Iridix at 38; 1.11 and 0.83 without Iridix), so two thirds of
+what the filter did. A higher threshold does not make it up: RAW16 then
+darkens the shadows, by a third at 128. Not looked at: whether GEN32 can
+be made to keep up (the ISP's place on the memory bus, the clocks).
+
+**Decision (2026-11-25): the driver writes the bypass registers at the end
+of a frame.** With frames passing, a control that switches a block in or
+out only notes it, and the interrupt of the main path's output end (the
+second path's when the main one is off) writes both registers, in the
+vertical blanking; the start and stop of the second stream go the same
+way. Sinter, the sharpening and Iridix switched about 80 times a second
+for 20 s each, and Iridix again under `dd`: no shifted frame in either
+stream, where the driver before gave 93, 57 and 72.
+
+Flashed 2026-11-25 19:48 UTC (without the rollback: this camera has no SD
+card in it now; the partitions before are saved by `flash.sh`): streaming
+28 s after boot, the VIC in step, and no shifted frame in a minute of `dd`
+and 40 s of switching. To watch: a night and a day of recording.
+
+Also found there, open:
+
+- In IR light with a lamp on, auto exposure hunted, the exposure going
+  down and up again every three seconds, with the lowered target for
+  highlights going between 4 and 5 sixteenths. The same loop as by day
+  ([Night mode](#night-mode), the decision of 2026-11-25); to be seen
+  again at night.
+- A green bar a macroblock or two wide in the last rows of a stream for a
+  few frames, gone at the next keyframe: five times in the high stream in
+  the night of 2026-11-24, and in the low stream while Sinter was
+  switched on and off (the frames noisy then). The kernel logged no
+  "frame too large" for them. `shiftscan.py` lists these too, in the last
+  rows only.
+- With something light close in front at night (gain code 1 to 2, the
+  target lowered by 7 to 11 sixteenths) the dark parts show isolated
+  light pixels, 25 to 60 in a 640 x 360 corner, and faint vertical
+  streaks; none at gain code 37 with the target at 0. The same with
+  either frame buffer.
+- `nvrframe.py clip` stops before the end of some recordings and exits 0
+  (twice in ten hours): the last line of a scan says how far it got.
 
 ### Snapshot buffers
 

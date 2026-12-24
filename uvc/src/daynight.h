@@ -12,7 +12,10 @@
 // whatever is near the lens (a hand over it reads brighter than daylight).
 // So with the LEDs on uvcd probes: LEDs off for a few seconds, and day only
 // if the scene stays below DAY_EXPOSURE without them. Probes back off while
-// they keep failing, and come sooner when the exposure moves.
+// they keep failing, and come sooner when the exposure moves. The filter
+// is still out in a probe, and a lamp's infrared reads as light the day
+// picture won't have: after a day of under two minutes the next has to
+// read a stop lighter than the one that gave it, until that light has gone.
 
 void daynight_start(const struct config *c);
 void daynight_stop(void);

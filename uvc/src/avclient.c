@@ -138,6 +138,11 @@ static cJSON *feature_flags(void) {
     // volume slider the next (docs/protect-streaming.md, Talkback)
     BOOL(f, "speaker", cfg->talkback);
     BOOL(f, "adjustableSpeakerVolume", cfg->talkback);
+    // Protect's hasAec: the iOS app talks to a camera without it over the
+    // AAC WebSocket, where no audio reached the camera, and to one with it
+    // in Opus like the web UI (a G4 Instant, 2026-11-11). uvcd's part of
+    // echo cancelling is muting the microphone while it plays (audio_duck).
+    BOOL(f, "aec", cfg->talkback);
     // Protect stores these as null unless advertised, and ds (Protect 7.3's
     // device service) then fails to deserialize the camera's featureFlags
     // when handling its events (hotplug is a required struct). Shapes and

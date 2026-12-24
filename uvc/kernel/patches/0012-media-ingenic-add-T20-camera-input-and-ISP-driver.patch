@@ -67,14 +67,14 @@ new file mode 100644
 index 000000000..076de7775
 --- /dev/null
 +++ b/drivers/media/platform/ingenic/t20-isp.c
-@@ -0,0 +1,1742 @@
+@@ -0,0 +1,1949 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Ingenic T20 camera input (VIC) and ISP core: a parallel Bayer sensor in,
 + * NV12 out of two paths, each a video node: DS1 at the sensor's size (the
 + * main stream; the SoC has no full-resolution writer) and DS2 scaled down
 + * (the second stream). Black level, white balance (automatic from the
-+ * ISP's statistics, or set by hand), a colour matrix, sRGB gamma and the
++ * ISP's statistics, or set by hand), a colour matrix, a tone curve and the
 + * colour space converter with brightness, contrast and saturation; the blocks that need
 + * calibration tables (shading, noise reduction, Iridix) are bypassed.
 + *
@@ -148,9 +148,16 @@ index 000000000..076de7775
 +#define ISP_TEMPER_ENABLE	BIT(0)
 +#define ISP_TEMPER_THRESH_SHORT	0x2c4
 +#define ISP_TEMPER_THRESH_LONG	0x2c8
-+/* Temper's frame buffer: the filtered previous frame, 32 bits a pixel */
++/*
++ * Temper's frame buffer: the filtered previous frame, read and written each
++ * frame, 16 bits a pixel. As GEN32 (base mode 5, 32 bits a pixel) Temper
++ * filters more, but at 1080p that traffic falls behind when the CPU keeps
++ * the memory bus busy, and the frame loses pixels: the rest of it comes out
++ * shifted sideways.
++ */
 +#define ISP_TEMPER_FB		0xa00	/* bits 3:0 base mode, as the writers' */
-+#define ISP_TEMPER_FB_GEN32	5	/* 0 (reset) reads back black */
++#define ISP_TEMPER_FB_RAW16	6	/* 0 (reset) reads back black */
++#define ISP_TEMPER_FB_BPP	2
 +#define ISP_TEMPER_FB_WRITE_ON	BIT(16)
 +#define ISP_TEMPER_FB_READ_ON	BIT(17)
 +#define ISP_TEMPER_FB_WRITE_CANCEL BIT(24)
@@ -182,10 +189,20 @@ index 000000000..076de7775
 +#define ISP_CSC_FILTER		BIT(1)
 +#define ISP_CSC_HDOWN		BIT(2)
 +#define ISP_CSC_VDOWN		BIT(3)
++/*
++ * The exposure histogram: how much of the frame, of 65536, is below the
++ * first threshold, between the first two, between the last two and above
++ * the last (the rest is between the second and the third). Of the pixels
++ * as the sensor gives them, 8 bits, in proportion to its exposure and
++ * gain: before Iridix and the tone curve. A frame's worth, every frame.
++ */
++#define ISP_AE_THRESHOLD(n)	(0x800 + 4 * (n))	/* n: 0 to 3, 8 bits */
++#define ISP_AE_HIST(n)		(0x820 + 4 * (n))	/* n: 0 to 3 */
 +#define ISP_AWB_RG		0x858	/* 4.8 fixed point, 12 bits */
 +#define ISP_AWB_BG		0x85c
 +#define ISP_AWB_SUM		0x860	/* pixels counted */
 +#define ISP_AWB_STATS_MODE	0x868
++#define ISP_AWB_STATS_WHITE	0x840	/* highest pixel value counted, 10 bits */
 +#define ISP_AWB_STATS_RG_BG	1	/* R/G and B/G (0: G/R and G/B) */
 +#define ISP_NOISE_PROFILE_LUT	0x1d00	/* 128 8-bit entries, by intensity */
 +/* Output n's sharpening: on bit 0 (coring bits 3:2 at reset); strength */
@@ -239,6 +256,11 @@ index 000000000..076de7775
 + * (set after this). Bit 8 keeps its
 + * reset value. The DS2 path is bypassed but when it streams: then its
 + * scaler, gamma and colour space converter run.
++ *
++ * A block switched in or out while a frame passes shifts the rest of that
++ * frame sideways (seen of Iridix, Sinter and sharpening): with frames
++ * passing, the interrupt handler writes these registers at the end of one,
++ * in the vertical blanking.
 + */
 +#define ISP_BYPASS_LOW_MIN	(BIT(1) | GENMASK(7, 3) | BIT(8) | \
 +				 GENMASK(10, 9) | GENMASK(15, 13) | GENMASK(22, 18) | \
@@ -260,6 +282,16 @@ index 000000000..076de7775
 +#define T20_ISP_BLACK_LEVEL	40
 +
 +/*
++ * The gain (4.8 fixed point) that takes the JX-F22's saturated pixels to the
++ * ISP's full scale. They pile up at 740 to 800 of 1023 after the black
++ * level, below it, so without the gain a blown-out area keeps a green that
++ * stops short of the red and blue the white balance has raised: pink.
++ */
++#define T20_ISP_WHITE_GAIN	344
++/* The AWB leaves out pixels above this, of 1023 after the gains: clipped ones */
++#define T20_ISP_AWB_WHITE	960
++
++/*
 + * Sinter (spatial noise reduction) with a flat noise profile until the
 + * sensor is calibrated; the control sets the thresholds of all its bands
 + */
@@ -269,9 +301,10 @@ index 000000000..076de7775
 +#define T20_ISP_SHARPNESS_DEFAULT	0x30	/* the block's reset strength */
 +/*
 + * Temper (temporal noise reduction) on the same noise profile; the control
-+ * sets its noise threshold. It needs a frame buffer of 4 bytes a pixel.
-+ * At 64 it halves the frame-to-frame noise of static areas at high gain
-+ * without visible trails behind moving things.
++ * sets its noise threshold. It needs a frame buffer of 2 bytes a pixel.
++ * At 64 it takes a quarter to a third off the frame-to-frame noise of
++ * static areas at full gain, without visible trails behind moving things;
++ * above that the shadows darken (at 128 by a third).
 + */
 +#define T20_ISP_CID_TEMPORAL_NR		(V4L2_CID_USER_BASE + 0x1301)
 +#define T20_ISP_TEMPORAL_NR_DEFAULT	64
@@ -282,16 +315,54 @@ index 000000000..076de7775
 + * picture.
 + */
 +#define T20_ISP_CID_DRC			(V4L2_CID_USER_BASE + 0x1302)
++/*
++ * How much of the tone curve's added contrast is on, of 128: 0 is plain
++ * sRGB, whose shadows are brighter, for a picture short of light.
++ */
++#define T20_ISP_CID_TONE_CONTRAST	(V4L2_CID_USER_BASE + 0x1303)
++#define T20_ISP_TONE_CONTRAST_MAX	128
++/*
++ * The exposure histogram's four thresholds (rising, of 255) and its five
++ * bins, of 65536, lowest first: what the scene gives the sensor, whatever
++ * the picture settings make of it. For an auto exposure in user space.
++ */
++#define T20_ISP_CID_AE_THRESHOLDS	(V4L2_CID_USER_BASE + 0x1304)
++#define T20_ISP_CID_AE_HISTOGRAM	(V4L2_CID_USER_BASE + 0x1305)
++/*
++ * Digital gain (4.8 fixed point), for when the sensor's exposure and gain
++ * are at their most: it multiplies the white balance gains, which come
++ * after the noise reduction.
++ */
++#define T20_ISP_DIGITAL_GAIN_MAX	(4 * ISP_WB_GAIN_ONE)
 +
 +/* Auto white balance: least pixels for a valid measure, damping (1/n per frame) */
 +#define T20_ISP_AWB_MIN_PIXELS	10000
 +#define T20_ISP_AWB_DAMPING	4
 +
 +/*
-+ * DS1 gamma: the sRGB curve at 129 points, 12 bits, as
-+ * round(4095 * srgb(i / 128)) with srgb(x) = 12.92 x below 0.0031308 and
-+ * 1.055 x^(1 / 2.4) - 0.055 above.
++ * Gamma of both outputs at 129 points, 12 bits: the sRGB curve, then more
++ * contrast in the middle, round(4095 * c(srgb(i / 128))) with srgb(x) =
++ * 12.92 x below 0.0031308 and 1.055 x^(1 / 2.4) - 0.055 above, and c(v) =
++ * v - sin(2 pi v) / (4 pi): slope 1/2 at black and white, 3/2 at mid grey.
++ * Plain sRGB was flat next to other cameras. The tone contrast control
++ * mixes it with the sRGB curve alone, the second table.
 + */
++static const u16 t20_isp_gamma[129] = {
++	   0,  182,  299,  398,  488,  574,  657,  737,  814,  891,
++	 965, 1038, 1109, 1179, 1248, 1315, 1381, 1446, 1509, 1572,
++	1633, 1693, 1751, 1809, 1865, 1920, 1974, 2027, 2079, 2129,
++	2179, 2227, 2275, 2321, 2367, 2411, 2454, 2497, 2538, 2579,
++	2618, 2657, 2695, 2732, 2768, 2803, 2838, 2872, 2905, 2937,
++	2968, 2999, 3028, 3058, 3086, 3114, 3141, 3167, 3193, 3219,
++	3243, 3267, 3291, 3313, 3336, 3358, 3379, 3400, 3420, 3439,
++	3459, 3478, 3496, 3514, 3531, 3548, 3565, 3581, 3597, 3613,
++	3628, 3643, 3657, 3671, 3685, 3698, 3712, 3725, 3737, 3749,
++	3762, 3773, 3785, 3796, 3807, 3818, 3829, 3839, 3849, 3860,
++	3869, 3879, 3889, 3898, 3907, 3916, 3925, 3934, 3942, 3951,
++	3959, 3967, 3976, 3984, 3992, 3999, 4007, 4015, 4022, 4030,
++	4037, 4045, 4052, 4059, 4067, 4074, 4081, 4088, 4095,
++};
++
 +static const u16 t20_isp_gamma_srgb[129] = {
 +	   0,  347,  538,  679,  794,  894,  982, 1062, 1136, 1204,
 +	1268, 1329, 1386, 1441, 1493, 1543, 1591, 1638, 1683, 1726,
@@ -566,6 +637,13 @@ index 000000000..076de7775
 +	dma_addr_t temper_dma;
 +	size_t temper_size;
 +	int wb_red, wb_blue;		/* the AWB's gains, 4.8 fixed point */
++	int digital_gain;		/* 4.8 fixed point; read by the interrupt handler */
++
++	spinlock_t bypass_lock;		/* the fields below */
++	u32 bypass[2];			/* what ISP_BYPASS_LOW and _HIGH are to hold */
++	bool bypass_due;		/* not written yet */
++	bool frames;			/* frames are passing */
++	u32 ae_hist[4];			/* the last frame's ISP_AE_HIST */
 +};
 +
 +static void isp_write(struct t20_isp *isp, u32 reg, u32 val)
@@ -585,6 +663,36 @@ index 000000000..076de7775
 +
 +/* Hardware programming */
 +
++/* Blocks in and out of the pipeline: now, or with frames passing at the end of one */
++static void t20_isp_bypass(struct t20_isp *isp, u32 reg, u32 mask, u32 val)
++{
++	u32 *bypass = &isp->bypass[reg == ISP_BYPASS_HIGH];
++	unsigned long flags;
++
++	spin_lock_irqsave(&isp->bypass_lock, flags);
++	*bypass = (*bypass & ~mask) | (val & mask);
++	if (isp->frames)
++		isp->bypass_due = true;
++	else
++		isp_write(isp, reg, *bypass);
++	spin_unlock_irqrestore(&isp->bypass_lock, flags);
++}
++
++/* Frames start or stop passing; what waited for the end of one is written */
++static void t20_isp_set_frames(struct t20_isp *isp, bool frames)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&isp->bypass_lock, flags);
++	isp->frames = frames;
++	if (isp->bypass_due) {
++		isp_write(isp, ISP_BYPASS_LOW, isp->bypass[0]);
++		isp_write(isp, ISP_BYPASS_HIGH, isp->bypass[1]);
++		isp->bypass_due = false;
++	}
++	spin_unlock_irqrestore(&isp->bypass_lock, flags);
++}
++
 +static u32 t20_isp_coef(int c)
 +{
 +	return min(abs(c), 0x7fff) | (c < 0 ? ISP_COEF_SIGN : 0);
@@ -592,10 +700,29 @@ index 000000000..076de7775
 +
 +static void t20_isp_set_wb(struct t20_isp *isp, int red, int blue)
 +{
-+	isp_write(isp, ISP_WB_GAIN(0), red);
-+	isp_write(isp, ISP_WB_GAIN(1), ISP_WB_GAIN_ONE);
-+	isp_write(isp, ISP_WB_GAIN(2), ISP_WB_GAIN_ONE);
-+	isp_write(isp, ISP_WB_GAIN(3), blue);
++	int white = T20_ISP_WHITE_GAIN * READ_ONCE(isp->digital_gain) / ISP_WB_GAIN_ONE;
++	int most = max3(red, blue, ISP_WB_GAIN_ONE) * white / ISP_WB_GAIN_ONE;
++
++	/* All of them less when one would pass the register's most: no tint */
++	if (most > ISP_WB_GAIN_MAX)
++		white = white * ISP_WB_GAIN_MAX / most;
++	isp_write(isp, ISP_WB_GAIN(0), min(red * white / ISP_WB_GAIN_ONE, ISP_WB_GAIN_MAX));
++	isp_write(isp, ISP_WB_GAIN(1), white);
++	isp_write(isp, ISP_WB_GAIN(2), white);
++	isp_write(isp, ISP_WB_GAIN(3), min(blue * white / ISP_WB_GAIN_ONE, ISP_WB_GAIN_MAX));
++}
++
++/* The tone curve of both outputs, with this much of its added contrast */
++static void t20_isp_set_gamma(struct t20_isp *isp, int contrast)
++{
++	int i, v;
++
++	for (i = 0; i < ARRAY_SIZE(t20_isp_gamma); i++) {
++		v = t20_isp_gamma_srgb[i] + (t20_isp_gamma[i] - t20_isp_gamma_srgb[i]) *
++		    contrast / T20_ISP_TONE_CONTRAST_MAX;
++		isp_write(isp, ISP_DS1_GAMMA_LUT + 4 * i, v);
++		isp_write(isp, ISP_DS2_GAMMA_LUT + 4 * i, v);
++	}
 +}
 +
 +/*
@@ -629,8 +756,8 @@ index 000000000..076de7775
 +
 +	for (i = 0; i < 4; i++)
 +		isp_write(isp, ISP_SINTER_THRESH(i), thresh | thresh << 16);
-+	isp_update(isp, ISP_BYPASS_LOW, ISP_BYPASS_SINTER,
-+		   thresh ? 0 : ISP_BYPASS_SINTER);
++	t20_isp_bypass(isp, ISP_BYPASS_LOW, ISP_BYPASS_SINTER,
++		       thresh ? 0 : ISP_BYPASS_SINTER);
 +}
 +
 +/*
@@ -641,7 +768,7 @@ index 000000000..076de7775
 +static void t20_isp_set_temper(struct t20_isp *isp, int thresh)
 +{
 +	u32 w = isp->width, h = isp->height;
-+	size_t size = (size_t)w * h * 4;
++	size_t size = (size_t)w * h * ISP_TEMPER_FB_BPP;
 +
 +	if (thresh && size > isp->temper_size) {
 +		if (isp->temper_buf)
@@ -660,17 +787,17 @@ index 000000000..076de7775
 +	if (thresh) {
 +		isp_write(isp, ISP_TEMPER_FB_WIDTH, w);
 +		isp_write(isp, ISP_TEMPER_FB_HEIGHT, h);
-+		isp_write(isp, ISP_TEMPER_FB_LINE_OFFSET, w * 4);
++		isp_write(isp, ISP_TEMPER_FB_LINE_OFFSET, w * ISP_TEMPER_FB_BPP);
 +		isp_write(isp, ISP_TEMPER_FB_BANK(0), isp->temper_dma);
 +		isp_write(isp, ISP_TEMPER_FB_BANK(1), isp->temper_dma);
 +		isp_write(isp, ISP_TEMPER_THRESH_SHORT, thresh);
 +		isp_write(isp, ISP_TEMPER_THRESH_LONG, thresh);
 +	}
 +	isp_write(isp, ISP_TEMPER_FB, thresh ?
-+		  ISP_TEMPER_FB_GEN32 | ISP_TEMPER_FB_WRITE_ON | ISP_TEMPER_FB_READ_ON :
++		  ISP_TEMPER_FB_RAW16 | ISP_TEMPER_FB_WRITE_ON | ISP_TEMPER_FB_READ_ON :
 +		  ISP_TEMPER_FB_WRITE_CANCEL | ISP_TEMPER_FB_READ_CANCEL);
 +	isp_write(isp, ISP_TEMPER_FB_AXI, !!thresh);
-+	isp_update(isp, ISP_BYPASS_LOW, ISP_BYPASS_TEMPER, thresh ? 0 : ISP_BYPASS_TEMPER);
++	t20_isp_bypass(isp, ISP_BYPASS_LOW, ISP_BYPASS_TEMPER, thresh ? 0 : ISP_BYPASS_TEMPER);
 +	isp_update(isp, ISP_TEMPER, ISP_TEMPER_ENABLE, thresh ? ISP_TEMPER_ENABLE : 0);
 +}
 +
@@ -678,7 +805,7 @@ index 000000000..076de7775
 +static void t20_isp_set_iridix(struct t20_isp *isp, int strength)
 +{
 +	isp_update(isp, ISP_IRIDIX_STRENGTH, 0xff, strength);
-+	isp_update(isp, ISP_BYPASS_LOW, ISP_BYPASS_IRIDIX, strength ? 0 : ISP_BYPASS_IRIDIX);
++	t20_isp_bypass(isp, ISP_BYPASS_LOW, ISP_BYPASS_IRIDIX, strength ? 0 : ISP_BYPASS_IRIDIX);
 +}
 +
 +/* Sharpening of both outputs: 0 bypasses it */
@@ -690,10 +817,10 @@ index 000000000..076de7775
 +		isp_update(isp, ISP_DS_SHARPEN_STRENGTH(n), 0xff, strength);
 +		isp_update(isp, ISP_DS_SHARPEN(n), ISP_SHARPEN_ON, strength ? ISP_SHARPEN_ON : 0);
 +	}
-+	isp_update(isp, ISP_BYPASS_LOW, ISP_BYPASS_DS1_SHARPEN,
-+		   strength ? 0 : ISP_BYPASS_DS1_SHARPEN);
-+	isp_update(isp, ISP_BYPASS_HIGH, ISP_BYPASS_DS2_SHARPEN,
-+		   strength ? 0 : ISP_BYPASS_DS2_SHARPEN);
++	t20_isp_bypass(isp, ISP_BYPASS_LOW, ISP_BYPASS_DS1_SHARPEN,
++		       strength ? 0 : ISP_BYPASS_DS1_SHARPEN);
++	t20_isp_bypass(isp, ISP_BYPASS_HIGH, ISP_BYPASS_DS2_SHARPEN,
++		       strength ? 0 : ISP_BYPASS_DS2_SHARPEN);
 +}
 +
 +/*
@@ -824,19 +951,17 @@ index 000000000..076de7775
 +	isp_write(isp, ISP_ACTIVE_WIDTH, w);
 +	isp_write(isp, ISP_ACTIVE_HEIGHT, h);
 +	isp_write(isp, ISP_RGGB_START, isp->rggb_start);
-+	isp_write(isp, ISP_BYPASS_LOW, ISP_BYPASS_LOW_MIN);
-+	isp_write(isp, ISP_BYPASS_HIGH, ISP_BYPASS_HIGH_MIN);
++	t20_isp_bypass(isp, ISP_BYPASS_LOW, ~0, ISP_BYPASS_LOW_MIN);
++	t20_isp_bypass(isp, ISP_BYPASS_HIGH, ~0, ISP_BYPASS_HIGH_MIN);
 +	for (i = 0; i < 4; i++)
 +		isp_write(isp, ISP_SENSOR_OFFSET(i), T20_ISP_BLACK_LEVEL);
 +	isp_write(isp, ISP_AWB_STATS_MODE, ISP_AWB_STATS_RG_BG);
++	isp_write(isp, ISP_AWB_STATS_WHITE, T20_ISP_AWB_WHITE);
 +	for (i = 0; i < ARRAY_SIZE(t20_isp_ccm); i++)
 +		isp_write(isp, ISP_CCM_COEF(i), t20_isp_coef(t20_isp_ccm[i]));
 +	for (i = 0; i < 128; i += 4)
 +		isp_write(isp, ISP_NOISE_PROFILE_LUT + i, T20_ISP_NOISE_PROFILE * 0x01010101);
-+	for (i = 0; i < ARRAY_SIZE(t20_isp_gamma_srgb); i++) {
-+		isp_write(isp, ISP_DS1_GAMMA_LUT + 4 * i, t20_isp_gamma_srgb[i]);
-+		isp_write(isp, ISP_DS2_GAMMA_LUT + 4 * i, t20_isp_gamma_srgb[i]);
-+	}
++	t20_isp_set_gamma(isp, T20_ISP_TONE_CONTRAST_MAX);
 +	isp_update(isp, ISP_DS1_GAMMA, ISP_GAMMA_ENABLE, ISP_GAMMA_ENABLE);
 +	isp_update(isp, ISP_DS2_GAMMA, ISP_GAMMA_ENABLE, ISP_GAMMA_ENABLE);
 +	isp_write(isp, ISP_DS1_CSC + CSC_ENABLE, ISP_CSC_MATRIX | ISP_CSC_FILTER |
@@ -859,6 +984,7 @@ index 000000000..076de7775
 +	writel(0, isp->irqc + IRQC_ENABLE);
 +	writel(GENMASK(22, 0), isp->irqc + IRQC_MASK);
 +	writel(VIC_CONTROL_SAFE_RESET, isp->vic + VIC_CONTROL);
++	t20_isp_set_frames(isp, false);
 +}
 +
 +/* Writers, DS2's blocks and the path's interrupt line; latched in vertical blanking */
@@ -885,7 +1011,7 @@ index 000000000..076de7775
 +		else
 +			t20_isp_set_scaler(isp, ISP_DS2_SCALER, isp->width, isp->height,
 +					   w, h);
-+		isp_update(isp, ISP_BYPASS_HIGH, bypass, 0);
++		t20_isp_bypass(isp, ISP_BYPASS_HIGH, bypass, 0);
 +	}
 +
 +	isp_update(isp, ISP_IRQ_SOURCE(path->line),
@@ -907,7 +1033,7 @@ index 000000000..076de7775
 +	writel(readl(isp->irqc + IRQC_ENABLE) & ~bit, isp->irqc + IRQC_ENABLE);
 +	t20_isp_set_buffer(path, NULL);
 +	if (path == &isp->paths[T20_ISP_SUB])
-+		isp_update(isp, ISP_BYPASS_HIGH, ISP_BYPASS_DS2_RUN, ISP_BYPASS_DS2_RUN);
++		t20_isp_bypass(isp, ISP_BYPASS_HIGH, ISP_BYPASS_DS2_RUN, ISP_BYPASS_DS2_RUN);
 +}
 +
 +/* A frame out of the path: the next frame's address latches in this vertical blanking */
@@ -937,7 +1063,7 @@ index 000000000..076de7775
 +static irqreturn_t t20_isp_irq(int irq, void *data)
 +{
 +	struct t20_isp *isp = data;
-+	struct t20_isp_path *awb_path;
++	struct t20_isp_path *last;
 +	u32 pending, status;
 +	int i;
 +
@@ -958,11 +1084,25 @@ index 000000000..076de7775
 +	isp_write(isp, ISP_IRQ_CLEAR, 0);
 +	isp_write(isp, ISP_IRQ_CLEAR, status);
 +
-+	/* White balance once a frame, on the main path's end if it runs */
-+	awb_path = &isp->paths[READ_ONCE(isp->paths[T20_ISP_MAIN].streaming) ?
-+			       T20_ISP_MAIN : T20_ISP_SUB];
-+	if (READ_ONCE(isp->awb_on) && (status & BIT(awb_path->line)))
-+		t20_isp_awb(isp);
++	/*
++	 * Once a frame, on the main path's end if it runs: white balance, the
++	 * blocks switched in or out since the last, and the exposure histogram
++	 */
++	last = &isp->paths[READ_ONCE(isp->paths[T20_ISP_MAIN].streaming) ?
++			   T20_ISP_MAIN : T20_ISP_SUB];
++	if (status & BIT(last->line)) {
++		if (READ_ONCE(isp->awb_on))
++			t20_isp_awb(isp);
++		spin_lock(&isp->bypass_lock);
++		if (isp->bypass_due) {
++			isp_write(isp, ISP_BYPASS_LOW, isp->bypass[0]);
++			isp_write(isp, ISP_BYPASS_HIGH, isp->bypass[1]);
++			isp->bypass_due = false;
++		}
++		for (i = 0; i < ARRAY_SIZE(isp->ae_hist); i++)
++			isp->ae_hist[i] = isp_read(isp, ISP_AE_HIST(i));
++		spin_unlock(&isp->bypass_lock);
++	}
 +
 +	for (i = 0; i < T20_ISP_PATHS; i++)
 +		if ((status & BIT(isp->paths[i].line)) &&
@@ -1114,6 +1254,7 @@ index 000000000..076de7775
 +	t20_isp_set_buffer(path, path->active);
 +
 +	if (!isp->streaming) {
++		t20_isp_set_frames(isp, true);
 +		isp_write(isp, ISP_INPUT_MODE, ISP_INPUT_SAFE_START);
 +		t20_isp_vic_start(isp);
 +		ret = v4l2_subdev_enable_streams(isp->sensor, isp->sensor_pad, BIT_ULL(0));
@@ -1266,12 +1407,25 @@ index 000000000..076de7775
 +		isp->red->val = isp->wb_red;
 +		isp->blue->val = isp->wb_blue;
 +	}
++	if (ctrl->id == T20_ISP_CID_AE_HISTOGRAM) {
++		u32 *bin = ctrl->p_new.p_u32;
++		unsigned long flags;
++
++		spin_lock_irqsave(&isp->bypass_lock, flags);
++		bin[0] = isp->ae_hist[0];
++		bin[1] = isp->ae_hist[1];
++		bin[3] = isp->ae_hist[2];
++		bin[4] = isp->ae_hist[3];
++		spin_unlock_irqrestore(&isp->bypass_lock, flags);
++		bin[2] = 65536 - min(65536u, bin[0] + bin[1] + bin[3] + bin[4]);
++	}
 +	return 0;
 +}
 +
 +static int t20_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 +{
 +	struct t20_isp *isp = container_of(ctrl->handler, struct t20_isp, ctrls);
++	int i;
 +
 +	switch (ctrl->id) {
 +	case V4L2_CID_AUTO_WHITE_BALANCE:
@@ -1299,6 +1453,17 @@ index 000000000..076de7775
 +		return 0;
 +	case T20_ISP_CID_DRC:
 +		t20_isp_set_iridix(isp, ctrl->val);
++		return 0;
++	case T20_ISP_CID_TONE_CONTRAST:
++		t20_isp_set_gamma(isp, ctrl->val);
++		return 0;
++	case T20_ISP_CID_AE_THRESHOLDS:
++		for (i = 0; i < 4; i++)
++			isp_write(isp, ISP_AE_THRESHOLD(i), ctrl->p_new.p_u8[i]);
++		return 0;
++	case V4L2_CID_DIGITAL_GAIN:
++		WRITE_ONCE(isp->digital_gain, ctrl->val);
++		t20_isp_set_wb(isp, isp->wb_red, isp->wb_blue);
 +		return 0;
 +	}
 +	return -EINVAL;
@@ -1338,14 +1503,49 @@ index 000000000..076de7775
 +	.step = 1,
 +};
 +
++static const struct v4l2_ctrl_config t20_isp_tone_contrast = {
++	.ops = &t20_isp_ctrl_ops,
++	.id = T20_ISP_CID_TONE_CONTRAST,
++	.name = "Tone Curve Contrast",
++	.type = V4L2_CTRL_TYPE_INTEGER,
++	.max = T20_ISP_TONE_CONTRAST_MAX,
++	.step = 1,
++	.def = T20_ISP_TONE_CONTRAST_MAX,
++};
++
++static const struct v4l2_ctrl_config t20_isp_ae_thresholds = {
++	.ops = &t20_isp_ctrl_ops,
++	.id = T20_ISP_CID_AE_THRESHOLDS,
++	.name = "Exposure Histogram Thresholds",
++	.type = V4L2_CTRL_TYPE_U8,
++	.max = 255,
++	.step = 1,
++	.dims = { 4 },
++};
++
++static const struct v4l2_ctrl_config t20_isp_ae_histogram = {
++	.ops = &t20_isp_ctrl_ops,
++	.id = T20_ISP_CID_AE_HISTOGRAM,
++	.name = "Exposure Histogram",
++	.type = V4L2_CTRL_TYPE_U32,
++	.max = 65536,
++	.step = 1,
++	.dims = { 5 },
++	.flags = V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY,
++};
++
 +static int t20_isp_init_ctrls(struct t20_isp *isp)
 +{
++	/* The thresholds the core starts with */
++	static const u8 thresholds[] = { 0x10, 0x20, 0xd0, 0xe0 };
 +	struct v4l2_ctrl_handler *h = &isp->ctrls;
 +	const struct v4l2_ctrl_ops *ops = &t20_isp_ctrl_ops;
++	struct v4l2_ctrl *ctrl;
 +
 +	isp->wb_red = ISP_WB_GAIN_ONE;
 +	isp->wb_blue = ISP_WB_GAIN_ONE;
-+	v4l2_ctrl_handler_init(h, 10);
++	isp->digital_gain = ISP_WB_GAIN_ONE;
++	v4l2_ctrl_handler_init(h, 14);
 +	isp->awb = v4l2_ctrl_new_std(h, ops, V4L2_CID_AUTO_WHITE_BALANCE, 0, 1, 1, 1);
 +	isp->red = v4l2_ctrl_new_std(h, ops, V4L2_CID_RED_BALANCE, 0,
 +				     ISP_WB_GAIN_MAX, 1, ISP_WB_GAIN_ONE);
@@ -1358,8 +1558,14 @@ index 000000000..076de7775
 +	v4l2_ctrl_new_std(h, ops, V4L2_CID_SHARPNESS, 0, 255, 1, T20_ISP_SHARPNESS_DEFAULT);
 +	v4l2_ctrl_new_custom(h, &t20_isp_temporal_nr, NULL);
 +	v4l2_ctrl_new_custom(h, &t20_isp_drc, NULL);
++	v4l2_ctrl_new_custom(h, &t20_isp_tone_contrast, NULL);
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_DIGITAL_GAIN, ISP_WB_GAIN_ONE,
++			  T20_ISP_DIGITAL_GAIN_MAX, 1, ISP_WB_GAIN_ONE);
++	ctrl = v4l2_ctrl_new_custom(h, &t20_isp_ae_thresholds, NULL);
++	v4l2_ctrl_new_custom(h, &t20_isp_ae_histogram, NULL);
 +	if (h->error)
 +		return h->error;
++	memcpy(ctrl->p_cur.p_u8, thresholds, sizeof(thresholds));
 +	v4l2_ctrl_auto_cluster(3, &isp->awb, 0, true);
 +	v4l2_ctrl_cluster(3, &isp->brightness);
 +	isp->sd.ctrl_handler = h;
@@ -1642,6 +1848,7 @@ index 000000000..076de7775
 +		return -ENOMEM;
 +	isp->dev = dev;
 +	mutex_init(&isp->hw_lock);
++	spin_lock_init(&isp->bypass_lock);
 +	isp->width = 1920;
 +	isp->height = 1080;
 +	for (i = 0; i < T20_ISP_PATHS; i++)

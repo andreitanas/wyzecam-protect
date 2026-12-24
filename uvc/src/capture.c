@@ -33,4 +33,6 @@ void capture_isp(const struct isp_params *p) { capture_v4l2_isp(p); }
 
 void capture_night(int night) { capture_v4l2_night(night); }
 
+void capture_leds(int on) { capture_v4l2_leds(on); }
+
 int capture_exposure(void) { return capture_v4l2_exposure(); }

@@ -137,14 +137,27 @@ driver uses:
   for the R, Gr, Gb, B positions, 12-bit units; on with bypass bit 2 clear.
   The JX-F22's level is 40 (measured at the shortest exposure: Y is uniform,
   and the same at analog gain codes 0, 40 and 79).
+- **The JX-F22's white level** is below the ISP's full scale: with gains of
+  1 and a blown-out window in view, the AWB statistics' pixel count
+  (0x860) against their upper limit (0x840) drops sharply between 800 and
+  740 of 1023, and little above or below. A gain of 1.34 on every channel
+  takes the saturated pixels to full scale (measured 2026-11-11: the green
+  of blown-out areas reaches 254 of 255 at 1.31 and 255 at 1.41).
 - **White balance**: 0x300/0x304/0x308/0x30c gains for the same positions,
   4.8 fixed point (0x100 = 1), 12 bits. "00" is the red pixel whatever the
   Bayer start: raising 0x300 warms the picture. 0x310-0x31c is a second black
   offset after the gains (also 12-bit units).
+  All four raised together are a digital gain, after the noise reduction
+  if the bypass bits are in the pipeline's order: the driver's digital
+  gain control multiplies each by up to 4 (auto exposure took it there in
+  a dark room at the sensor's full gain, 2026-11-12; how exactly the luma
+  follows was not measured), and the white level gain of 1.34 below is
+  the same thing. The block named digital gain (bypass bit 3) has not
+  been looked for.
 - **Colour matrix**: 0x480-0x4a0 row-major 3x3 on linear RGB, sign and
   magnitude (bit 15), 1/256; 0x4a4 bit 0 enable. Reset: identity.
 - **DS1 gamma**: LUT of 129 12-bit entries at 0x11000 (one per 32-bit word),
-  input evenly spaced; 0x4e4 bit 0 enable, bit 1 CPU priority (reset 1: CPU
+  input evenly spaced (it can be rewritten while streaming, and reads back; the driver's tone contrast control does that for both outputs, 2026-11-12, and whether a frame shows the change half made was not looked at); 0x4e4 bit 0 enable, bit 1 CPU priority (reset 1: CPU
   writes always land), bit 2 ready. On with bypass bit 26 clear. Written before
   the stream starts; reads back while idle.
 - **Colour space converter, DS1**: the coefficients are sign and magnitude,
@@ -155,9 +168,32 @@ driver uses:
   count, for the whole frame, updated every frame. 0x4c selects the tap: 0
   (reset) is before the colour matrix, after the white balance gains. 0x840
   and 0x844 bound the pixel values counted (10 bits), 0x848-0x854 the ratios
-  (defaults 0.25 to 2).
+  (defaults 0.25 to 2). 0x840 is the upper bound (reset 0x3ff): pixels
+  above it are not counted, which keeps clipped ones out.
 - **AE statistics**: 0x820-0x82c a normalised 5-bin histogram (bins 0, 1, 3, 4;
   bin 2 is the rest), thresholds at 0x800-0x80c; 0x48 selects the tap.
+  Verified 2026-11-26 (tap 0, the reset value): the thresholds are 8 bits
+  (reset 0x10, 0x20, 0xd0, 0xe0, and reset again when the core is) and the
+  bins are shares of 65536: below the first, between the first and the
+  second, between the third and the fourth, above the fourth; the four
+  add up to 65532-65535 with the upper three at 253 to 255. A new set
+  every frame, and a changed threshold shows within 160 ms. The levels
+  are linear in the light, after the digital gain and before Iridix:
+  Iridix's strength 0, 8 or 64 does not move them, twice the digital gain
+  moves them as a stop of sensor gain does, and (1346 lines, gain code 24), (673, 40), (336, 56) give the same
+  histogram. The median of one IR scene at gain codes 8, 24, 40, 56: 8.6,
+  16.9, 30.9, 60.0, so about 1.5 of the 255 is there without light; by
+  day at gain code 0, with the exposure moved under one light, 2 fits
+  best (the levels of 40 to 70% of the frame against the exposure, 24 to
+  1346 lines). At one light (168 lines, gain code 0), (84, 16), (42, 32)
+  and (21, 48) the last three give one histogram and the first another
+  below level 64: half the frame under 10.9 where the three have 8.2,
+  70% under 21.5 for 18.7, the same from 64 up: the sensor's black
+  level at codes under 16, see "analog gain codes under 16" below
+  (`hist-black.txt` in uvc/build/av-debug/2026-11-26-hdr-high).
+  The driver gives both as array controls ("Exposure Histogram
+  Thresholds", "Exposure Histogram"), the bins read in the interrupt of
+  the output's end.
 - **Sinter** (spatial noise reduction): bypass bit 9; 0x280 config (reset
   0x41c: on); 0x290-0x29c the thresholds of bands 0, 1, 2, 4, horizontal and
   vertical, 8 bits in bits 7:0 and 23:16; 0x2ac-0x2b8 strengths (reset 0xff);
@@ -198,6 +234,40 @@ slightly crisper with no visible noise gain; at 0xa0 the sensor noise is
 amplified. The demosaic's own sharpening (0x43c directional, 0x440
 non-directional, signed 4.4, 0x30 and 0x20 at reset) is left at reset.
 
+## Blocks switched while a frame passes (2026-11-24)
+
+- **The Iridix bypass bit (0x40 bit 15) changed while a frame is passing
+  shifts the rest of that frame sideways**, by tens of pixels, the left
+  edge wrapped round to the right and magenta there (the Bayer pattern
+  read a row off: the pixels are lost before the demosaic). One frame a
+  change; the DS1 writers' alarms (+0x38) read 0x110, then 0x130, after
+  it. Writing the Iridix strength (0x3c4), or the bypass register with the
+  value it has, does not. The same of Sinter's bit (9) and of the
+  sharpening's (27, and 4 of 0x44), 2026-11-25: 93 and 57 shifted frames
+  in 20 s of switching each. **Written in the interrupt of the DS1
+  output's end, the bypass registers shift nothing**: none in 20 s each of
+  Sinter, sharpening and Iridix switched about 80 times a second, in
+  either stream.
+- **Temper's GEN32 frame buffer does not keep up with the memory bus when
+  the CPU is busy on it, and the frame then loses pixels**: the rest of it
+  comes out shifted the same way, with nothing written to the ISP. 8.3 MB
+  are read and 8.3 MB written a frame (415 MB/s). 1,524 such frames in 20
+  hours of 2026-11-24; with `dd if=/dev/zero of=/dev/null bs=4M` running
+  on the camera, 412 in a minute against 1 without. With Temper off: none
+  in a minute of that load. **With the frame buffer RAW16 (0xa00 bits 3:0
+  = 6, 0xa24 = width x 2, changed while streaming): none in a minute of
+  it**, and 180 in 30 s when back at GEN32; and none in the night that
+  followed (871,000 frames, where the night before had 65 to 90 an hour).
+  The core's input statistics
+  stay in step through the shifted frames and the VIC reports no error.
+  Steps of brightness or of the sensor's exposure do not cause them.
+  Clocks then: AHB0 200 MHz, DDR 500 MHz, ISP 100 MHz.
+- Not understood: once, after the Temporal Noise Reduction control went
+  to 0 and back while streaming (and after other tests, among them
+  reading every core register every 2 ms), the next stream start gave
+  frames of zeros from the writers until a reboot; reloading the driver
+  and the VIC's reset did not help. VIC control read 9 then.
+
 ## Temporal noise reduction (verified 2026-10-28)
 
 Temper (the Apical "Temper" and "Temper Frame Buffer" groups) blends each
@@ -209,12 +279,14 @@ frame with the filtered previous one, which it keeps in memory:
   long); 0x2cc bits 3:0 the recursion limit (lower: longer history; 2 at
   reset). Bypassed by 0x40 bit 10. It uses Sinter's noise profile (the LUT
   at 0x1d00, 0x2e0-0x2ec).
-- Frame buffer, 0xa00: bits 3:0 base mode, in the video writers' codes. It
-  must be 5 (GEN32): at 0 (reset) the frame reads back as zeros and the
-  picture is black. Bit 16 write on, 17 read on (both 1 at reset), 24 and
-  25 cancel. 0xa10/0xa14 width and height, 0xa18/0xa1c bank 0 and 1 base
-  (the same buffer for both), 0xa24 line offset (width × 4), 0xa28 bit 0
-  AXI port on. 4 bytes a pixel: 8.3 MB at 1080p.
+- Frame buffer, 0xa00: bits 3:0 base mode, in the video writers' codes: 5
+  (GEN32, 4 bytes a pixel, 8.3 MB at 1080p) or 6 (RAW16, 2 bytes, 4.1 MB);
+  at 0 (reset) the frame reads back as zeros and the picture is black.
+  Bit 16 write on, 17 read on (both 1 at reset), 24 and 25 cancel.
+  0xa10/0xa14 width and height, 0xa18/0xa1c bank 0 and 1 base (the same
+  buffer for both), 0xa24 line offset (width × bytes a pixel), 0xa28 bit 0
+  AXI port on. GEN32 at 1080p loses pixels when the memory bus is busy
+  (above).
 - Measured on the JX-F22 at 1080p, frame-to-frame luma noise (std of the
   difference, median over static 16×16 blocks): at gain code 79, 2.54
   without, 2.06 at threshold 48, 1.00 at 128, 0.95 at 255; with auto
@@ -229,6 +301,19 @@ frame with the filtered previous one, which it keeps in memory:
   removes 30-75% (frame-to-frame differences in the quietest blocks and on
   the desk; spatial residual in the flattest blocks). No banding or other
   artefacts seen.
+- Again on 2026-11-25 (`v4l2grab` at exposure 4 lines and gain code 79 in
+  daylight, a still scene, `uvc/tools/nv12noise.py`: frame-to-frame luma
+  noise, median over 16×16 blocks). With Iridix at 38, which lifts the
+  shadows and their noise: 5.13 and 4.66 without Temper; GEN32 2.46 and
+  2.51 at threshold 64, 1.51 at 128; RAW16 3.29 to 3.39 at 64, 3.18 at 96,
+  2.19 and 2.23 at 128. Without Iridix: 1.11 without, RAW16 0.83 at 64,
+  0.67 at 128. So at 64 RAW16 removes two thirds of what GEN32 does.
+- **RAW16 darkens the picture as the threshold goes up**: mean luma 75.4
+  at 64 (75.6 without Temper), 73.2 at 96, 69.5 at 128, 61.4 at 255; at
+  128 the shadows (luma 16 to 63) are 7 to 9 levels darker, the highlights
+  as they were. GEN32 does not (95.7 at 128 against 95.5 at 64). The
+  recursion limit (0x2cc) at 0, 1, 4 or 8 changes RAW16's noise by under
+  5%; at 15 it filters almost nothing.
 
 ## Iridix, local tone mapping (verified 2026-10-28)
 
@@ -259,6 +344,34 @@ After its reset the sensor sends frames in a default mode, on all pins,
 until register 0x12 bit 6 (sleep) is set (verified 2026-11-10: PCLK, HSYNC
 and VSYNC toggle on port A from the driver's probe on, and a started VIC
 counts frames). The driver sets the bit right after the reset.
+
+## Sensor (JX-F22) analog gain codes under 16
+
+Register 0x00: bits 6:4 the octave, bits 3:0 sixteenths over it. With
+the octave bits 0 (codes 0 to 15, gains 1 to 1.94) the black level is
+not uniform (measured 2026-11-26 by day, a dark room with a window;
+`uvc/build/av-debug/2026-11-26-hdr-high/black-gain/`):
+
+- At 2 lines of exposure with the ISP's offset at 16 (written a second
+  into the stream and not read back while it ran), where codes 16 to
+  79 give a frame of one level outside the window (linear 54 to 60 of
+  4095 after the gains, the walls within 3 of each other at code 16), the
+  codes under 16 give 130 to 195 at the left wall, rising with the code
+  as the sky's signal does, 160 to 244 in the leftmost columns, and 16
+  falling to 3 at the right wall.
+- At working exposures it is the same surplus and deficit: one light at
+  (56 lines, code 0) has the left wall at Y 34 and pink (R - G 17) and
+  the right wall at Y 1; at (28, 16), (14, 32) and (7, 48) both walls are
+  grey (Y 13 and 9). (224, 0) against (112, 16) the same. The last rows
+  of the frame carry the surplus too.
+- It does not come with the exposure time: the surplus is as large at 2
+  lines as at 56 to 224. Whether it needs light in the frame is not
+  known: the black level of 40 above was found with Y uniform at code 0
+  too, in what light is not recorded.
+- Ingenic's driver writes the code to the register and nothing else, and
+  lists code 0 as gain 1.
+
+uvcd keeps the gain at 16 or over.
 
 ## Sensor (JX-F22) mirror and flip
 

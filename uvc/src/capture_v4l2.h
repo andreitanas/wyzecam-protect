@@ -13,5 +13,6 @@ int capture_v4l2_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma);
 int capture_v4l2_exposure(void);
 void capture_v4l2_isp(const struct isp_params *p);
 void capture_v4l2_night(int on);
+void capture_v4l2_leds(int on);
 
 #endif

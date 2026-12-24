@@ -25,6 +25,8 @@
 #define PROBE_MOVED 100000     // exposure change that brings a probe forward
 #define CUSTOM_STEP 50000      // exposure per icrCustomValue step
 #define SHORT_DAY_MS 120000    // a day shorter than this was a mistake
+#define FOOLED_BY 65536        // day again only this much (a stop) lighter than the mistake
+#define FOOLED_GONE_S 60       // seconds that much darker than it: that light has gone
 
 static const struct config *cfg;
 static pthread_t thread;
@@ -62,8 +64,10 @@ static void gpio_out(int gpio, int value) {
 }
 
 static void set_leds(int on) {
-    if (on != leds_on)
+    if (on != leds_on) {
         gpio_out(GPIO_LEDS, on);
+        capture_leds(on);
+    }
     leds_on = on;
 }
 
@@ -92,6 +96,7 @@ static int probe(void) {
     for (int t = 0; t < PROBE_MS && running; t += 250) {
         sleep_ms(250);
         int e = exposure();
+        log_debug("daynight: probe, exposure %d", e);
         if (e > max)
             max = e;
     }
@@ -102,6 +107,9 @@ static void *daynight_main(void *arg) {
     int64_t now = mono_ms(), switched = now, day_since = 0;
     int64_t next_probe = 0, interval = PROBE_MIN_MS, last_probe = 0;
     int above = 0, below = 0, avg = 0, ref = 0;
+    // The reading that last said day, and one of them whose day was short:
+    // a lamp reads much lighter with the filter out than the day is with it
+    int day_at = 0, fooled = 0, gone = 0;
     set_night(0, 0);
     while (running) {
         sleep_ms(1000);
@@ -116,7 +124,14 @@ static void *daynight_main(void *arg) {
         } else {
             int shift = lux ? (custom - 2) * CUSTOM_STEP : 0;
             int night_exp = cfg->night_exposure - shift, day_exp = cfg->day_exposure - shift;
+            int day_bar = fooled && fooled - FOOLED_BY < day_exp ? fooled - FOOLED_BY : day_exp;
             int e = now - switched < SETTLE_MS ? -1 : exposure();
+            // (Even with the LEDs on: without them it reads darker still)
+            gone = night && fooled && e > fooled + PROBE_MOVED ? gone + 1 : e < 0 ? gone : 0;
+            if (gone >= FOOLED_GONE_S) {
+                log_info("daynight: the light of the short day has gone (%d)", e);
+                fooled = gone = 0;
+            }
             if (e >= 0 && now / 1000 % 10 == 0)
                 log_debug("daynight: %s, exposure %d (night above %d, day below %d)",
                           night ? "night" : "day", e, night_exp, day_exp);
@@ -131,9 +146,10 @@ static void *daynight_main(void *arg) {
             } else if (!leds) {
                 // No LEDs: the reading is the scene's own light.
                 set_leds(0);
-                below = e < day_exp ? below + 1 : 0;
+                below = e < day_bar ? below + 1 : 0;
                 if (below >= DAY_AFTER_S) {
-                    log_info("daynight: day, exposure %d < %d", e, day_exp);
+                    log_info("daynight: day, exposure %d < %d", e, day_bar);
+                    day_at = e;
                     set_night(0, 0);
                 }
             } else if (!leds_on) {
@@ -147,15 +163,18 @@ static void *daynight_main(void *arg) {
                 if (e < day_exp && (now >= next_probe || moved)) {
                     int m = probe();
                     last_probe = mono_ms();
-                    if (m >= 0 && m < day_exp) {
-                        log_info("daynight: day, exposure %d < %d without IR LEDs", m, day_exp);
+                    if (m >= 0 && m < day_bar) {
+                        log_info("daynight: day, exposure %d < %d without IR LEDs", m, day_bar);
+                        day_at = m;
                         set_night(0, 0);
                     } else {
                         set_leds(1);
+                        if (fooled && m > fooled + PROBE_MOVED)
+                            fooled = 0;
                         interval = interval * 2 < PROBE_MAX_MS ? interval * 2 : PROBE_MAX_MS;
                         next_probe = last_probe + interval;
-                        log_info("daynight: still dark without IR LEDs (%d), next check in %d s",
-                                 m, (int)(interval / 1000));
+                        log_info("daynight: still dark without IR LEDs (%d, day below %d), next check in %d s",
+                                 m, day_bar, (int)(interval / 1000));
                         switched = last_probe; // let the LEDs' exposure settle again
                         avg = 0;
                         ref = -1; // set from the next settled reading
@@ -177,7 +196,13 @@ static void *daynight_main(void *arg) {
                 } else {
                     interval = interval * 2 < PROBE_MAX_MS ? interval * 2 : PROBE_MAX_MS;
                     next_probe = switched + interval;
+                    if (day_at > 0) {
+                        fooled = day_at;
+                        log_info("daynight: a day of %d s after reading %d: day only below %d now",
+                                 (int)((switched - day_since) / 1000), fooled, fooled - FOOLED_BY);
+                    }
                 }
+                day_at = 0; // (a day set from Protect has no reading)
             } else {
                 day_since = switched;
             }
