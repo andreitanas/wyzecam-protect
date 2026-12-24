@@ -1,6 +1,8 @@
 #ifndef UVC_CONFIG_H
 #define UVC_CONFIG_H
 
+#include "mask.h"
+
 struct config {
     char nvr[64];       // Protect host
     int nvr_port;       // its camera port (wss)
@@ -43,6 +45,9 @@ struct config {
     int adopted;
     int shutter; // Protect's shutter exposure setting (isp.h), kept as hdr is
     int hdr; // Protect's HDR switch (isp.h), kept: Protect sends it only when it changes
+    // Protect's privacy zones (mask_format), kept so that a restarted camera
+    // shows nothing of them before Protect sends them again
+    char masks[MASK_TEXT];
     int watchdog; // hardware watchdog timeout, s (0: off)
 };
 

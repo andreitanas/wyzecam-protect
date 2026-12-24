@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
     pthread_create(&sig_thread, NULL, signal_main, &stop_set);
 
     board_led_connected(0);
-    isp_init(cfg.hdr, cfg.shutter);
+    isp_init(cfg.hdr, cfg.shutter, cfg.masks);
     struct source *lop = &hi;
     if (cfg.capture) {
         source_init(&hi, "capture:hi");

@@ -12,6 +12,7 @@ int capture_v4l2_jpeg(uint8_t **data, size_t *len);
 int capture_v4l2_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma);
 int capture_v4l2_exposure(void);
 void capture_v4l2_isp(const struct isp_params *p);
+void capture_v4l2_mask(const struct mask_set *m);
 void capture_v4l2_night(int on);
 void capture_v4l2_leds(int on);
 

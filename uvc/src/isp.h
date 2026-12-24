@@ -8,10 +8,14 @@
 // reported back.
 
 // hdr, shutter: the HDR switch and the shutter mode as last set (below)
-void isp_init(int hdr, int shutter);
+// masks: the privacy zones as last set (mask_format)
+void isp_init(int hdr, int shutter, const char *masks);
 // Merge payload into the settings (reset: back to defaults first), apply
 // them, and return them for the response.
 cJSON *isp_change(const cJSON *payload, int reset);
+// Protect's privacy zones ("masks"), as text for the state file. A reset
+// keeps them: only Protect's word that there are none uncovers the picture.
+void isp_masks(char *out, size_t cap);
 // Protect's HDR setting is this switch (ChangeVideoSettings' video.hdrMode)
 // and the ISP settings' hdrMode ("superHdr": High): the camera's dynamic
 // range compression off or at one of two strengths (capture_v4l2.c).

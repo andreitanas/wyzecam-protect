@@ -2,12 +2,14 @@
 // stopped): both H.264 streams, JPEG snapshots, raw frames, the exposure
 // figure, ISP settings, restarts for flip and mirror, and start/stop cycles.
 // Writes /tmp/snap0.jpg (normal), /tmp/snap1.jpg (flipped), /tmp/snap2.jpg
-// (mirrored) and /tmp/raw.nv12 (the low-resolution frame).
+// (mirrored), /tmp/raw.nv12 (the low-resolution frame) and /tmp/mask*
+// (privacy zones; with an argument only these run).
 //   make build/test_capture_v4l2-mipsel; copy it over, stop uvcd, run it.
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "capture_v4l2.h"
 #include "util.h"
@@ -53,6 +55,64 @@ static void streams(struct source *hi, struct source *lo, const char *when) {
     CHECK(lf >= 45, "lo %d frames", lf);
 }
 
+static double cpu_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    return t.tv_sec + t.tv_nsec / 1e9;
+}
+
+// The low stream's H.264 to a file, to look at: from a keyframe, ms long
+static void record(struct source *s, const char *path, int ms) {
+    struct queue q;
+    FILE *f = fopen(path, "wb");
+    queue_init(&q);
+    source_subscribe(s, &q);
+    for (int64_t end = mono_ms() + ms; f && mono_ms() < end;) {
+        struct frame *fr = queue_pop(&q, 100);
+        if (fr) {
+            fwrite(fr->data, 1, fr->len, f);
+            frame_unref(fr);
+        }
+    }
+    source_unsubscribe(s, &q);
+    queue_destroy(&q);
+    if (f)
+        fclose(f);
+}
+
+static void snapshot(const char *path);
+
+// Privacy zones: none, a third of the picture in two polygons, all of it,
+// none again; /tmp/mask*.jpg, .h264 and what each costs
+static void privacy(struct source *hi, struct source *lo) {
+    static const char *const zones[] = {"", "50,50,450,100,300,700;600,300,950,300,950,900,600,900",
+                                        "0,0,1000,0,1000,1000,0,1000", ""};
+    static uint8_t raw[640 * 360 * 3 / 2];
+    for (int i = 0; i < 4; i++) {
+        struct mask_set m = {0};
+        char name[32];
+        int w, h, black = 0;
+        mask_parse(&m, zones[i]);
+        capture_v4l2_mask(&m);
+        snprintf(name, sizeof(name), "/tmp/mask%d.jpg", i);
+        snapshot(name); // the first one after the change
+        CHECK(capture_v4l2_raw(raw, sizeof(raw), &w, &h, 1) == (int)sizeof(raw), "raw");
+        for (int k = 0; k < 640 * 360; k++)
+            black += raw[k] == 0;
+        double c = cpu_s();
+        int64_t t = mono_ms();
+        snprintf(name, sizeof(name), "zones %d", i);
+        streams(hi, lo, name);
+        printf("zones %d: %.1f%% of the CPU, %d%% of the raw frame black\n", i,
+               (cpu_s() - c) * 1e5 / (mono_ms() - t), black * 100 / (640 * 360));
+        CHECK(i != 2 || black == 640 * 360, "%d black", black);
+        snprintf(name, sizeof(name), "/tmp/mask%d.h264", i);
+        record(lo, name, 2500);
+        snprintf(name, sizeof(name), "/tmp/maskhi%d.h264", i);
+        record(hi, name, 3000);
+    }
+}
+
 static void snapshot(const char *path) {
     uint8_t *jpg;
     size_t len;
@@ -74,7 +134,7 @@ static void snapshot(const char *path) {
     free(jpg);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     struct config c;
     memset(&c, 0, sizeof(c));
     c.fps = 25;
@@ -91,6 +151,12 @@ int main(void) {
     CHECK(capture_v4l2_available(), "no t20-isp-main");
     CHECK(capture_v4l2_start(&c, &hi, &lo) == 0, "start");
     streams(&hi, &lo, "start");
+    privacy(&hi, &lo);
+    if (argc > 1) { // only these
+        capture_v4l2_stop();
+        printf(failures ? "%d FAILURES\n" : "all passed\n", failures);
+        return failures != 0;
+    }
 
     snapshot("/tmp/snap0.jpg");
     int64_t t = mono_ms();

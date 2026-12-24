@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "config.h"
+#include "mask.h"
 #include "source.h"
 
 // The camera pipeline: sensor and ISP, a full-resolution H.264 encoder
@@ -33,6 +34,10 @@ struct isp_params {
     int shutter;
 };
 void capture_isp(const struct isp_params *p);
+
+// Privacy zones: black from the next frame on in both streams, JPEGs and raw
+// frames. Before capture_start they are there from the first frame.
+void capture_mask(const struct mask_set *m);
 
 // The ISP's night mode (black and white, night tuning) or day mode.
 void capture_night(int night);

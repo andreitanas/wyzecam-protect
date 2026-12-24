@@ -47,12 +47,39 @@ static cJSON *defaults(void) {
 }
 
 static int hdr = 1, shutter; // guarded by lock
+static struct mask_set masks; // guarded by lock
 
-void isp_init(int hdr_on, int shutter_mode) {
+// {"0": null} without zones, else {"color": [0, 128, 128], "<id>":
+// {"update": bool, "coord": [x, y, ...]}, ...}: always all of the zones.
+static void read_masks(const cJSON *v, struct mask_set *m) {
+    const cJSON *z, *c;
+    m->n = 0;
+    cJSON_ArrayForEach(z, v) {
+        const cJSON *coord = cJSON_GetObjectItemCaseSensitive(z, "coord");
+        int n = cJSON_GetArraySize(coord), i = 0;
+        double *xy = n ? malloc(n * sizeof(*xy)) : NULL;
+        if (!xy)
+            continue;
+        cJSON_ArrayForEach(c, coord) xy[i++] = c->valuedouble;
+        mask_add(m, xy, n / 2);
+        free(xy);
+    }
+}
+
+void isp_masks(char *out, size_t cap) {
+    pthread_mutex_lock(&lock);
+    mask_format(&masks, out, cap);
+    pthread_mutex_unlock(&lock);
+}
+
+void isp_init(int hdr_on, int shutter_mode, const char *mask_text) {
     pthread_mutex_lock(&lock);
     hdr = !!hdr_on;
     shutter = shutter_mode;
     state = defaults();
+    mask_parse(&masks, mask_text);
+    if (masks.n)
+        capture_mask(&masks);
     pthread_mutex_unlock(&lock);
 }
 
@@ -112,6 +139,16 @@ cJSON *isp_change(const cJSON *payload, int reset) {
             continue;
         cJSON_DeleteItemFromObjectCaseSensitive(state, item->string);
         cJSON_AddItemToObject(state, item->string, cJSON_Duplicate(item, 1));
+    }
+    const cJSON *zones = cJSON_GetObjectItemCaseSensitive(payload, "masks");
+    if (zones) {
+        static struct mask_set now;
+        memset(&now, 0, sizeof(now));
+        read_masks(zones, &now);
+        if (memcmp(&now, &masks, sizeof(now))) {
+            masks = now;
+            capture_mask(&masks);
+        }
     }
     struct isp_params p = {
         .brightness = num("brightness"),

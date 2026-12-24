@@ -36,7 +36,7 @@ MOCK=$!
 sleep 1
 ./build/uvcd -c $T/uvcd.conf > $T/uvcd.log 2>&1 &
 UVCD=$!
-trap 'kill $UVCD 2>/dev/null' EXIT
+trap 'kill $UVCD 2>/dev/null || true' EXIT
 
 rc=0
 wait $MOCK || rc=$?
@@ -46,6 +46,8 @@ echo "== uvcd log"
 cat $T/uvcd.log
 echo "== state file"
 cat $T/uvcd.state
+grep -qx "MASKS=0,0,1000,0,1000,1000,0,1000;100,100,500,200,300,700" $T/uvcd.state ||
+    { echo "privacy zones not in the state file"; rc=1; }
 echo "== streamed FLV"
 python3 -I tools/flvdump.py --unifi -q $T/video1.flv
 [ $rc = 0 ] && echo OK

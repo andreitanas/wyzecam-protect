@@ -28,6 +28,7 @@
 
 #define ISP_BUFS 3  // per ISP output, shared with the encoders as dma-bufs
 #define ENC_BUFS 2  // encoded frames in flight per encoder
+#define COVER ISP_BUFS  // the encoders' index for a stream's cover, after the ISP's buffers
 #define JPEG_QUALITY 85
 #define AE_TARGET 115  // mean luma auto exposure aims for (full range)
 // A change of exposure shows in the frames measured 3 to 5 frames on (every
@@ -40,11 +41,18 @@ struct stream {
     struct source *src;
     int width, height, kbps, gop;
     int isp, enc;
-    int dmabuf[ISP_BUFS];
-    const uint8_t *map[ISP_BUFS];  // the ISP buffers (uncached): auto exposure, raw frames
+    int dmabuf[ISP_BUFS + 1];  // the ISP's buffers and the cover
+    uint8_t *map[ISP_BUFS + 1];  // (uncached, but the low stream's ISP buffers)
     size_t map_len, bpl;
     void *bs[ENC_BUFS];
     size_t bs_len[ENC_BUFS];
+    // Privacy zones (cover_frame): the zones in this stream's pixels, and a
+    // frame of our own for the encoders in place of the ISP's
+    struct mask_plan plan;    // mask_lock
+    unsigned plan_gen, seen;  // of the plan; of the frame at hand (mask_gen)
+    int cover_fd;             // the encoder context it is allocated from
+    size_t cover_len;
+    int cover_black, cover_failed;
     pthread_t thread;
 };
 
@@ -96,6 +104,11 @@ static int64_t jpeg_ms;
 static uint8_t *raw_buf;
 static size_t raw_cap;
 static int raw_want, raw_chroma, raw_len, raw_w, raw_h;
+
+// Protect's privacy zones; mask_gen counts their changes
+static pthread_mutex_t mask_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct mask_set masks;
+static volatile unsigned mask_gen = 1;
 
 // Serialises start, stop and restarts (a flip needs one)
 static pthread_mutex_t life_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -832,7 +845,7 @@ static int encoder_open(struct stream *s) {
     ctrl_set(s->enc, V4L2_CID_MPEG_VIDEO_H264_MAX_QP, 40);
 
     struct v4l2_requestbuffers req = {
-        .count = ISP_BUFS, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_DMABUF};
+        .count = ISP_BUFS + 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_DMABUF};
     TRY(xioctl(s->enc, VIDIOC_REQBUFS, &req));
     req = (struct v4l2_requestbuffers){
         .count = ENC_BUFS, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
@@ -884,7 +897,7 @@ static int isp_open(struct stream *s) {
     for (unsigned i = 0; i < ISP_BUFS; i++) {
         struct v4l2_buffer b = {.type = req.type, .memory = req.memory, .index = i};
         TRY(xioctl(s->isp, VIDIOC_QUERYBUF, &b));
-        void *m = mmap(NULL, b.length, PROT_READ, MAP_SHARED, s->isp, b.m.offset);
+        void *m = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, s->isp, b.m.offset);
         if (m == MAP_FAILED)
             TRY(-1);
         s->map[i] = m;
@@ -897,8 +910,112 @@ static int isp_open(struct stream *s) {
     return 0;
 }
 
+static void cover_close(struct stream *s) {
+    if (s->map[COVER])
+        munmap(s->map[COVER], s->cover_len);
+    if (s->dmabuf[COVER] >= 0)
+        close(s->dmabuf[COVER]);
+    if (s->cover_fd >= 0)
+        close(s->cover_fd);
+    s->map[COVER] = NULL;
+    s->dmabuf[COVER] = s->cover_fd = -1;
+    s->cover_black = 0;
+}
+
+// A frame of our own that the encoders take as a dma-buf: the input buffer
+// of an encoder context that never runs
+static int cover_open(struct stream *s) {
+    if (s->map[COVER])
+        return 0;
+    if ((s->cover_fd = open_named("t20-h264")) < 0)
+        return -1;
+    struct v4l2_format f = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT};
+    f.fmt.pix.width = s->width;
+    f.fmt.pix.height = s->height;
+    f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+    TRY(xioctl(s->cover_fd, VIDIOC_S_FMT, &f));
+    struct v4l2_requestbuffers req = {
+        .count = 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_MMAP};
+    TRY(xioctl(s->cover_fd, VIDIOC_REQBUFS, &req));
+    struct v4l2_buffer b = {.type = req.type, .memory = req.memory, .index = 0};
+    TRY(xioctl(s->cover_fd, VIDIOC_QUERYBUF, &b));
+    if (b.length < s->bpl * s->height * 3 / 2)
+        return -1;
+    void *m = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED, s->cover_fd, b.m.offset);
+    if (m == MAP_FAILED)
+        TRY(-1);
+    s->map[COVER] = m;
+    s->cover_len = b.length;
+    struct v4l2_exportbuffer e = {.type = req.type, .index = 0, .flags = O_RDONLY | O_CLOEXEC};
+    TRY(xioctl(s->cover_fd, VIDIOC_EXPBUF, &e));
+    s->dmabuf[COVER] = e.fd;
+    return 0;
+}
+
+// The privacy zones over the frame in ISP buffer i, before anything but
+// auto exposure sees it. Returns the buffer to encode, -1 for none (never
+// an uncovered frame).
+//
+// With the whole picture masked (Home Assistant's privacy mode) both streams
+// encode a cover painted black once: painting 3 MB of uncached memory 25
+// times a second would take much of the CPU. Else the main stream's zones
+// are painted in the ISP's buffer. The low stream's ISP buffers are cached,
+// and nothing writes the cache back for the encoder (videobuf2's dma-bufs
+// do not sync), so its painted frames are copied to the uncached cover.
+static int cover_frame(struct stream *s, unsigned i) {
+    int use = i;
+    pthread_mutex_lock(&mask_lock);
+    if (s->plan_gen != mask_gen) {
+        mask_plan_free(&s->plan);
+        if (mask_plan(&s->plan, &masks, s->width, s->height) < 0)
+            log_warn("capture: no memory for the privacy zones: all of %s masked", s->isp_name);
+        s->plan_gen = mask_gen;
+        s->cover_failed = 0;
+    }
+    s->seen = s->plan_gen;
+    pthread_mutex_unlock(&mask_lock);
+
+    // (Only this thread touches the plan from here)
+    const struct mask_plan *p = &s->plan;
+    int lo = s == &lo_st;
+    if (!p->full && !p->n) {
+        cover_close(s);
+        return use;
+    }
+    if (lo)
+        mask_paint(p, s->map[i], s->bpl, s->width, s->height); // for raw frames
+    if (!p->full && !lo) {
+        cover_close(s);
+        mask_paint(p, s->map[i], s->bpl, s->width, s->height);
+        __sync_synchronize(); // write-combined: out before the encoder reads
+        return use;
+    }
+    if (!s->cover_failed && cover_open(s) < 0) {
+        log_warn("capture: %s: no buffer for the privacy zones", s->isp_name);
+        cover_close(s);
+        s->cover_failed = 1;
+    }
+    if (s->cover_failed) {
+        if (lo)
+            return -1;
+        mask_paint(p, s->map[i], s->bpl, s->width, s->height);
+        __sync_synchronize(); // write-combined: out before the encoder reads
+        return use;
+    }
+    if (!p->full)
+        memcpy(s->map[COVER], s->map[i], s->bpl * s->height * 3 / 2);
+    else if (!s->cover_black)
+        mask_paint(p, s->map[COVER], s->bpl, s->width, s->height);
+    s->cover_black = p->full;
+    __sync_synchronize();
+    return COVER;
+}
+
 static void stream_close(struct stream *s) {
     enum v4l2_buf_type t;
+    cover_close(s);
+    mask_plan_free(&s->plan);
+    s->plan_gen = 0;
     if (s->isp >= 0) {
         t = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         xioctl(s->isp, VIDIOC_STREAMOFF, &t);
@@ -913,7 +1030,7 @@ static void stream_close(struct stream *s) {
         if (s->dmabuf[i] >= 0)
             close(s->dmabuf[i]);
         if (s->map[i])
-            munmap((void *)s->map[i], s->map_len);
+            munmap(s->map[i], s->map_len);
     }
     if (s->isp >= 0)
         close(s->isp);
@@ -937,7 +1054,7 @@ static int jpeg_open(void) {
     f.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
     TRY(xioctl(jpeg_fd, VIDIOC_S_FMT, &f));
     struct v4l2_requestbuffers req = {
-        .count = ISP_BUFS, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_DMABUF};
+        .count = ISP_BUFS + 1, .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_DMABUF};
     TRY(xioctl(jpeg_fd, VIDIOC_REQBUFS, &req));
     // A cached JPEG buffer if the driver gives one: copied out uncached, a
     // snapshot took 40-60 ms more
@@ -996,8 +1113,8 @@ static void jpeg_encode(unsigned i, const struct v4l2_buffer *ib) {
     xioctl(jpeg_fd, VIDIOC_QBUF, &cb);
 }
 
-// Serve the requests that need this ISP frame (before it goes back)
-static void serve(struct stream *s, unsigned i, const struct v4l2_buffer *ib, unsigned seq) {
+// Auto exposure from this ISP frame, as the ISP wrote it (privacy zones and all)
+static void expose(struct stream *s, unsigned i, unsigned seq) {
     if (s == &lo_st && seq % 2 == 0) {
         // (The levels as put out; at most 254, 255 being the clipped ones)
         int p1, p5, over = 0, near, high = output_luma(HIGH_LUMA), room = output_luma(HIGH_ROOM);
@@ -1011,11 +1128,20 @@ static void serve(struct stream *s, unsigned i, const struct v4l2_buffer *ib, un
         ae_step(scene_luma(luma), over, near);
         black_step(p1, p5);
     }
+}
+
+// Serve the requests that need this ISP frame (before it goes back); use:
+// the buffer to encode for it (cover_frame)
+static void serve(struct stream *s, unsigned i, int use, const struct v4l2_buffer *ib) {
     if (!jpeg_want && !raw_want)
         return;
     pthread_mutex_lock(&req_lock);
+    if (s->seen != mask_gen) { // the zones changed since: the next frame has them
+        pthread_mutex_unlock(&req_lock);
+        return;
+    }
     if (s == &hi_st && jpeg_want && jpeg_fd >= 0) {
-        jpeg_encode(i, ib);
+        jpeg_encode(use, ib);
         jpeg_want = 0;
         pthread_cond_broadcast(&req_cond);
     }
@@ -1053,12 +1179,18 @@ static void *stream_main(void *arg) {
         struct v4l2_buffer ib = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
         if (xioctl(s->isp, VIDIOC_DQBUF, &ib) < 0)
             continue;
-        serve(s, ib.index, &ib, seq++);
+        expose(s, ib.index, seq++);
+        int use = cover_frame(s, ib.index);
+        if (use < 0) {
+            xioctl(s->isp, VIDIOC_QBUF, &ib);
+            continue;
+        }
+        serve(s, ib.index, use, &ib);
 
         struct v4l2_buffer ob = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .memory = V4L2_MEMORY_DMABUF,
-                                 .index = ib.index, .bytesused = s->bpl * s->height * 3 / 2};
+                                 .index = use, .bytesused = s->bpl * s->height * 3 / 2};
         struct v4l2_buffer cb = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP};
-        ob.m.fd = s->dmabuf[ib.index];
+        ob.m.fd = s->dmabuf[use];
         ob.timestamp = ib.timestamp;
         if (xioctl(s->enc, VIDIOC_QBUF, &ob) == 0 && xioctl(s->enc, VIDIOC_DQBUF, &cb) == 0) {
             xioctl(s->enc, VIDIOC_DQBUF, &ob);
@@ -1094,8 +1226,8 @@ static int sensor_flips(void) {
 static int start(void) {
     struct stream *ss[2] = {&hi_st, &lo_st};
     for (int i = 0; i < 2; i++) {
-        ss[i]->isp = ss[i]->enc = -1;
-        for (unsigned j = 0; j < ISP_BUFS; j++)
+        ss[i]->isp = ss[i]->enc = ss[i]->cover_fd = -1;
+        for (unsigned j = 0; j <= ISP_BUFS; j++)
             ss[i]->dmabuf[j] = -1;
     }
     if (sensor < 0 && (sensor = open_named("jxf2x")) < 0)
@@ -1277,6 +1409,20 @@ void capture_v4l2_isp(const struct isp_params *p) {
              p->mirror ? " mirror" : "");
 }
 
+void capture_v4l2_mask(const struct mask_set *m) {
+    pthread_mutex_lock(&mask_lock);
+    masks = *m;
+    mask_gen++;
+    pthread_mutex_unlock(&mask_lock);
+    // The snapshot kept from before (one being made now has the old count)
+    pthread_mutex_lock(&req_lock);
+    free(jpeg);
+    jpeg = NULL;
+    jpeg_len = 0;
+    pthread_mutex_unlock(&req_lock);
+    log_info("capture: %d privacy zones", m->n);
+}
+
 void capture_v4l2_night(int on) {
     pthread_mutex_lock(&life_lock);
     night = on;
@@ -1303,6 +1449,7 @@ int capture_v4l2_jpeg(uint8_t **data, size_t *len) { return -1; }
 int capture_v4l2_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma) { return -1; }
 int capture_v4l2_exposure(void) { return -1; }
 void capture_v4l2_isp(const struct isp_params *p) {}
+void capture_v4l2_mask(const struct mask_set *m) {}
 void capture_v4l2_night(int on) {}
 void capture_v4l2_leds(int on) {}
 

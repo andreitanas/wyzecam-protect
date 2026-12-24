@@ -118,6 +118,7 @@ def handle_ws(conn, args):
     check(p.get("sysid") == 0xa598 and p.get("platform") == "sav837gw", "sysid/platform")
     check("person" in p.get("features", {}).get("smartDetectTypes", []), "smartDetectTypes")
     results["hello"] = p
+    check(p.get("features", {}).get("privacyMask") is True, "privacyMask")
 
     ws_send(conn, request(1, "ubnt_avclient_hello", {"controllerVersion": "7.3.70"}, False))
     reqs = {
@@ -127,7 +128,10 @@ def handle_ws(conn, args):
                                         "parameters": {"streamName": STREAM_NAME}}},
             "video2": {"avSerializer": {"destinations": ["file:///dev/null"]}},
             "video3": {"avSerializer": {"destinations": ["file:///dev/null"]}}}}),
-        4: request(4, "ChangeIspSettings", {"brightness": 60}),
+        4: request(4, "ChangeIspSettings", {"brightness": 60, "masks": {
+            "color": [0, 128, 128],
+            "1": {"update": True, "coord": [0, 0, 1000, 0, 1000, 1000, 0, 1000]},
+            "3": {"update": False, "coord": [100.4, 100, 500, 200, 300, 700]}}}),
         5: request(5, "ChangeSmartDetectSettings", {"objectTypes": ["person"]}),
         6: request(6, "ChangeAudioEventsSettings", {"some": "thing"}),  # unknown: echo
         7: request(7, "GetRequest", {"what": "snapshot", "uri":
@@ -161,6 +165,8 @@ def handle_ws(conn, args):
     check(v1.get("width") == 640 and v1.get("height") == 360, f"video1 size {v1.get('width')}x{v1.get('height')}")
     check(v1.get("avSerializer", {}).get("parameters", {}).get("streamName") == STREAM_NAME,
           "video1 streamName not echoed")
+    check(set(results.get("resp4", {}).get("payload", {}).get("masks") or {}) == {"color", "1", "3"},
+          "privacy zones not echoed")
     check(results.get("resp6", {}).get("payload") == {"some": "thing"}, "unknown request not echoed")
     check(results.get("resp8", {}).get("functionName") == "ubnt_avclient_paramAgreement",
           "time response name")

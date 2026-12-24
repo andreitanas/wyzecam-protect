@@ -171,7 +171,7 @@ diff --git a/drivers/media/platform/ingenic/t20-vpu-core.c b/drivers/media/platf
 new file mode 100644
 --- /dev/null
 +++ b/drivers/media/platform/ingenic/t20-vpu-core.c
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,414 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Ingenic T20 VPU: JPEG and H.264 encoders as V4L2 mem2mem devices
@@ -331,6 +331,7 @@ new file mode 100644
 +	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 +	src->ops = ops;
 +	src->mem_ops = &vb2_dma_contig_memops;
++	src->dma_attrs = DMA_ATTR_WRITE_COMBINE; /* userspace fills ours */
 +	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 +	src->lock = &ctx->vpu->lock;
 +	src->dev = ctx->vpu->dev;

@@ -211,6 +211,41 @@ the choice fell back to Auto. Like `hdrMode` it is sent only when changed.
 Its Frequency Setting is the ISP settings' `aeMode` (`auto`, `flick50`,
 `flick60`; the model also allows `manual` and `shutter`).
 
+## Privacy zones
+
+Protect offers privacy zones, and Home Assistant its privacy mode switch,
+for a camera with `hasPrivacyMask`: the hello's `features.privacyMask`, with
+`features.privacyMasks` `{maxZones, rectangleOnly}` for the limits (a G4
+Instant has 16, any polygon). It is read at every connection, no adoption
+needed; Home Assistant makes its switch when its integration loads.
+
+- Home Assistant's privacy mode is a zone over the whole picture named
+  `pyufp_privacy_zone`, the microphone's volume at 0 and recording off.
+  Protect sends the camera volume 1 for 0 (its `MIN_MIC_VOLUME`, which it
+  counts as muted), so uvcd takes 1 as silence.
+- The zones are `masks` in ChangeIspSettings, always all of them:
+  `{"0": null}` for none, else `{"color": [0, 128, 128], "<id>": {"update":
+  bool, "coord": [x, y, ...]}}`, in thousandths of the picture (a zone sent
+  with id 0 is given another first). For a flipped picture Protect flips
+  the zones itself.
+- **Decision (2026-12-24): uvcd paints them (`mask.c`, `cover_frame` in
+  `capture_v4l2.c`) before the encoders, snapshots and detection see a
+  frame**; only auto exposure sees the scene, so the picture is right when
+  they go. The zones are kept in the state file (`MASKS`) and are there from
+  the first frame after a restart. What cannot be done exactly hides more:
+  a frame that cannot be covered is dropped, zones that do not parse or fit
+  mask the whole picture. The whole picture masked, both streams encode a
+  buffer painted once.
+- Cost on the camera (2026-12-24, `test/test_capture_v4l2.c`, share of the
+  CPU for capture alone): 5% without zones, 9% with all of the picture
+  masked, 30% with a third of it. That third took 95% and brought the main
+  stream to 8 fps while the frame buffers were mapped uncached (10 MB/s):
+  the ISP's main queue and the encoders' input queues are write-combined
+  since (`DMA_ATTR_WRITE_COMBINE`, kernel patches 0012 and 0013). The low
+  stream's cached ISP buffers are painted for raw frames and copied to an
+  uncached one for the encoder: videobuf2's dma-bufs do not write the cache
+  back.
+
 ## Decisions
 
 - **Decision (2026-11-09): tag timestamps count from each connection's first

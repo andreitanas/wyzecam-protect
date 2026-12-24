@@ -31,6 +31,8 @@ int capture_raw(uint8_t *buf, size_t cap, int *w, int *h, int chroma) {
 
 void capture_isp(const struct isp_params *p) { capture_v4l2_isp(p); }
 
+void capture_mask(const struct mask_set *m) { capture_v4l2_mask(m); }
+
 void capture_night(int night) { capture_v4l2_night(night); }
 
 void capture_leds(int on) { capture_v4l2_leds(on); }

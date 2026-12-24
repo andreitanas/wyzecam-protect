@@ -122,6 +122,9 @@ build/test_flv: build/host/test/test_flv.o $(LIB_HOST_OBJ) $(NCNN_HOST)
 build/test_motion: test/test_motion.c build/host/src/motion.o
 	$(HOST_CC) $(CFLAGS_COMMON) -o $@ $^
 
+build/test_mask: test/test_mask.c src/mask.c src/mask.h
+	$(HOST_CC) $(CFLAGS_COMMON) -g -fsanitize=address,undefined -o $@ $(filter %.c,$^) -lm
+
 build/test_smart: test/test_smart.c build/host/src/smart.o build/host/$(CJSON)/cJSON.o
 	$(HOST_CC) $(CFLAGS_COMMON) -o $@ $^
 
@@ -135,6 +138,7 @@ build/test_flv_timeline: test/test_flv_timeline.c build/host/src/flv.o build/hos
 
 # On the camera, with our kernel (test/test_capture_v4l2.c)
 build/test_capture_v4l2-mipsel: test/test_capture_v4l2.c build/camera/src/capture_v4l2.o \
+		build/camera/src/mask.o \
 		build/camera/src/source.o build/camera/src/util.o build/camera/src/h264.o \
 		build/camera/$(MBEDTLS)/library/sha1.o build/camera/$(MBEDTLS)/library/platform_util.o
 	$(CAMERA_CC) $(CFLAGS_COMMON) -static -s -Wl,--gc-sections -o $@ $^ -lpthread -lm
@@ -179,10 +183,11 @@ build/test_fastconv_asan: test/test_fastconv.cpp src/fastconv.cpp $(NCNN_HOST)
 		-I$(NCNN)/src -o $@ $^ -lpthread
 
 test: build/test_flv build/test_motion build/test_smart build/test_stream_reply build/test_flv_timeline \
-		build/test_fastconv build/test_fastconv_asan build/test_talkback
+		build/test_fastconv build/test_fastconv_asan build/test_talkback build/test_mask
 	./build/test_fastconv third_party/models/yolo-fastest-1.1 2>&1 | grep -v "^overwrite built-in"
 	./build/test_fastconv_asan third_party/models/yolo-fastest-1.1 2>&1 | grep -c "largest difference"
 	./build/test_motion
+	./build/test_mask
 	./build/test_smart
 	./build/test_stream_reply
 	./build/test_flv_timeline

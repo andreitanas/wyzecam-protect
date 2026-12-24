@@ -67,7 +67,7 @@ new file mode 100644
 index 000000000..076de7775
 --- /dev/null
 +++ b/drivers/media/platform/ingenic/t20-isp.c
-@@ -0,0 +1,1949 @@
+@@ -0,0 +1,1956 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Ingenic T20 camera input (VIC) and ISP core: a parallel Bayer sensor in,
@@ -1799,6 +1799,13 @@ index 000000000..076de7775
 +	q->mem_ops = &vb2_dma_contig_memops;
 +	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 +	q->min_queued_buffers = 1;
++	/*
++	 * Userspace paints privacy zones into the main frames: write-combined,
++	 * plain uncached writes run at 10 MB/s. (Not with cached buffers, whose
++	 * allocation takes no such attribute.)
++	 */
++	if (path == &isp->paths[0])
++		q->dma_attrs = DMA_ATTR_WRITE_COMBINE;
 +	/*
 +	 * Userspace may ask for cached buffers (V4L2_MEMORY_FLAG_NON_COHERENT),
 +	 * from normal memory, to read frames faster than through the reserved

@@ -159,6 +159,11 @@ static cJSON *feature_flags(void) {
     NUM(st, "sdSlotCount", 0);
     NUM(st, "ssdSlotCount", 0);
     NUM(f, "videoDeviceCount", 1);
+    // Privacy zones (mask.h), and with them Home Assistant's privacy switch
+    BOOL(f, "privacyMask", 1);
+    cJSON *pm = OBJ(f, "privacyMasks");
+    NUM(pm, "maxZones", MASK_ZONES);
+    BOOL(pm, "rectangleOnly", 0);
     cJSON *hp = OBJ(f, "hotplug");
     cJSON_AddNullToObject(hp, "audio");
     cJSON_AddNullToObject(hp, "video");
@@ -639,6 +644,13 @@ static int handle(const char *text) {
         respond = 1;
     } else if (!strcmp(fn, "ResetIspSettings") || !strcmp(fn, "ChangeIspSettings")) {
         res = isp_change(payload, !strcmp(fn, "ResetIspSettings"));
+        static char masks[sizeof(cfg->masks)];
+        isp_masks(masks, sizeof(masks));
+        if (strcmp(masks, cfg->masks)) {
+            log_info("Protect: privacy zones %s", *masks ? masks : "off");
+            strcpy(cfg->masks, masks);
+            config_save_state(cfg);
+        }
     } else if (!strcmp(fn, "ChangeDeviceSettings")) {
         res = cJSON_CreateObject();
         STR(res, "name", cfg->name);

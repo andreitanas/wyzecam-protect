@@ -38,6 +38,9 @@ TELNETD FTPD FTPGET FTPPUT TFTPD HTTPD INETD UDHCPD DHCPRELAY DNSD FAKEIDENTD
 MODPROBE_SMALL NBDCLIENT TC LPD LPR LPQ SENDMAIL POPMAILDIR MAKEMIME REFORMIME"
 # On: static; the flash tools image/flash.sh and rollback write with
 ON="STATIC FLASHCP FLASH_ERASEALL FLASH_LOCK FLASH_UNLOCK"
+# BB_GLOBAL_CONST empty: busybox declares its pointers to globals const and
+# sets them all the same; clang then reads them before they are set (diff
+# crashed on every call, 2026-12-24)
 $MAKE defconfig >/dev/null
 python3 - "$OUT/.config" "$ON" $OFF <<'PY'
 import re, sys
@@ -49,6 +52,8 @@ for k in on:
 for k in off:
     s, n = re.subn(r'^CONFIG_%s=y$' % k, '# CONFIG_%s is not set' % k, s, flags=re.M)
     assert n == 1, k
+s, n = re.subn(r'^CONFIG_EXTRA_CFLAGS=""$', 'CONFIG_EXTRA_CFLAGS="-DBB_GLOBAL_CONST="', s, flags=re.M)
+assert n == 1, 'EXTRA_CFLAGS'
 open(path, 'w').write(s)
 PY
 yes "" | $MAKE oldconfig >/dev/null

@@ -111,7 +111,8 @@ static int16_t process(int16_t in, float gain) {
     return x > 32767 ? 32767 : x < -32768 ? -32768 : (int16_t)lrintf(x);
 }
 
-void audio_set_volume(int v) { volume = v < 0 ? 0 : v > 100 ? 100 : v; }
+// Protect's 1 is off: it sends no less for a level of 0 (its MIN_MIC_VOLUME)
+void audio_set_volume(int v) { volume = v <= 1 ? 0 : v > 100 ? 100 : v; }
 
 void audio_duck(int on) { ducked = on; }
 
