@@ -5,7 +5,7 @@
 #                       (image/build.sh); the Wyze bootloader flashes
 #                       it when the setup button is held at power-on
 #   config/overlay/     wifi, passwd, ssh key (../deploy, made by
-#                       ../deploy.sh), copied over the root filesystem at boot
+#                       ./deploy.sh), copied over the root filesystem at boot
 #   config/uvc/         uvcd.conf
 # The camera imports config/ into its config flash at every boot when the
 # card's copy differs; the card is optional after that. It then shows up in
@@ -20,7 +20,7 @@ CARD=${1:?usage: $0 /Volumes/CARD}
 DEPLOY=../deploy
 
 [ -d "$CARD" ] || { echo "$CARD is not mounted"; exit 1; }
-[ -d "$DEPLOY/config/overlay" ] || { echo "no $DEPLOY/config/overlay; run ../deploy.sh wifi and passwd"; exit 1; }
+[ -d "$DEPLOY/config/overlay" ] || { echo "no $DEPLOY/config/overlay; run ./deploy.sh wifi and passwd"; exit 1; }
 image/build.sh
 
 mkdir -p "$CARD/config/overlay" "$CARD/config/uvc"

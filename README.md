@@ -28,8 +28,6 @@ a UniFi OS console. `docs/kernel-modern.md` has the full state. Known gaps:
   not been checked in a dark room yet.
 - The JX-F23 sensor (later Wyze Cam v2 units) has a driver table and has not
   been run.
-- Installing with the setup button, the way onto a new camera, has not
-  been tried with this kernel; see Install.
 
 ## Build
 
@@ -46,15 +44,15 @@ image/build.sh              # build/image/{uImage,root.sqfs,demo.bin}
 ```
 
 - WiFi is WPA or WPA2 personal; WPA3-only networks are not supported.
-- `./deploy.sh wifi` and `./deploy.sh passwd` write the camera's settings
-  (WiFi network, root password, your SSH key) under `deploy/config/overlay`.
+- `uvc/deploy.sh wifi` and `uvc/deploy.sh passwd` write the camera's
+  settings (WiFi network, root password, your SSH key) under
+  `deploy/config/overlay`, which git ignores. The WiFi password is kept as
+  typed, so it is readable on the SD card.
 - `make -C uvc test` runs uvcd's tests on the host.
 
 ## Install
 
-- **New camera, by SD card. Not tried yet with this kernel:** it worked
-  with the vendor-kernel image, which used the same bootloader procedure
-  and file format.
+- **New camera, by SD card. Tested:**
   1. Run `uvc/make-sdcard.sh /Volumes/CARD`. It builds the image and copies
      `demo.bin` with your settings. The card has nothing per camera: each
      camera names itself after its MAC (`wyze-2BE8`) and makes its own
@@ -80,7 +78,7 @@ resets it to ready to adopt.
 
 ## On the camera
 
-- SSH as root with your key (`deploy.sh passwd` installs your public key).
+- SSH as root with your key (`uvc/deploy.sh passwd` installs your public key).
 - uvcd logs to `/tmp/uvcd.log`, the system to `/tmp/messages`; both are in
   RAM and size-capped.
 - Settings: `/config/uvc/uvcd.conf`.

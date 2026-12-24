@@ -1,12 +1,12 @@
 #!/bin/sh
-# The camera's settings, written under deploy/config/overlay/ (not in git).
-# uvc/make-sdcard.sh copies them to the SD card, and the camera installs
+# The camera's settings, written under ../deploy/config/overlay/ (not in git).
+# make-sdcard.sh copies them to the SD card, and the camera installs
 # them over its root filesystem at boot.
 #   ./deploy.sh wifi     the WiFi network (WPA or WPA2 personal)
 #   ./deploy.sh passwd   root's password and your SSH public key
 set -e
 cd "$(dirname "$0")"
-ETC=deploy/config/overlay/etc
+ETC=../deploy/config/overlay/etc
 
 ask() { # prompt variable [silent]
     while :; do
@@ -46,14 +46,14 @@ passwd)
     ask "Password for root: " PASS silent
     ask "Again: " PASS2 silent
     [ "$PASS" = "$PASS2" ] || { echo "the passwords differ" >&2; exit 1; }
-    mkdir -p $ETC deploy/config/overlay/root/.ssh
+    mkdir -p $ETC ../deploy/config/overlay/root/.ssh
     # SHA-512 crypt: the camera's dropbear checks it with musl's crypt()
     printf 'root:%s:0:0:root:/root:/bin/sh\n' "$(printf '%s' "$PASS" | openssl passwd -6 -stdin)" > $ETC/passwd
     echo "$ETC/passwd written"
     for k in id_ed25519 id_ecdsa id_rsa; do
         [ -f ~/.ssh/$k.pub ] || continue
-        cp ~/.ssh/$k.pub deploy/config/overlay/root/.ssh/authorized_keys
-        chmod 600 deploy/config/overlay/root/.ssh/authorized_keys
+        cp ~/.ssh/$k.pub ../deploy/config/overlay/root/.ssh/authorized_keys
+        chmod 600 ../deploy/config/overlay/root/.ssh/authorized_keys
         echo "~/.ssh/$k.pub is the camera's authorized key"
         exit 0
     done
